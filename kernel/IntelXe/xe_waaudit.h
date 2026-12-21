@@ -155,11 +155,12 @@ static constexpr uint32_t kXeCtxCtrlRestoreInhibit = 1u << 0, kXeCtxCtrlInhibitS
 static constexpr uint32_t kXeCtxCtrlFromDefault = (kXeCtxCtrlInhibitSyn | kXeCtxCtrlRestoreInhibit) << 16 | kXeCtxCtrlInhibitSyn;
 // set_context_control for an empty image (both enabled)
 static constexpr uint32_t kXeCtxCtrlEmpty = (1u << 3 | 1u) << 16 | (1u << 3 | 1u);
-static inline void xeLrcFromDefault(uint32_t *regs) {
+static inline void xeLrcFromDefault(uint32_t *regs, uint32_t gfx = 2000) {
 	regs[kXeCtxContextControl] = kXeCtxCtrlFromDefault;
 	regs[kXeCtxRingHead] = 0;
 	regs[kXeCtxBbPerCtxPtr] = 0;
 	regs[kXeCtxCsIndirectCtx] = 0;
 	regs[kXeCtxTimestamp] = 0;
-	regs[kXeCtxTimestampUdw] = 0;
+	// xp_mtl_rcs_offsets has PDP3_UDW (0x28c) here, not a timestamp.
+	if (gfx >= 2000) regs[kXeCtxTimestampUdw] = 0;
 }

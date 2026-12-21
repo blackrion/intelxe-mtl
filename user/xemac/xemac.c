@@ -24,6 +24,7 @@
 
 #include "drm-uapi/drm.h"
 #include "drm-uapi/xe_drm.h"
+#include "../uapi/intelxe_mmap.h"
 #include "../uapi/intelxe_drm.h"   // IntelXe.kext extensions (surface fences)
 #include "../uapi/intelxe_sensors.h" // debug.intelxe.sensors_raw (xemac_sensors)
 #include "xemac.h"
@@ -1542,7 +1543,7 @@ void *xemac_mmap(void *addr, size_t len, int prot, int flags, int fd, uint64_t o
 		errno = file ? EINVAL : EBADF;
 		return MAP_FAILED;
 	}
-	uint32_t type = offset >> 12;
+	uint32_t type = xeMmapType(offset);
 	len = (len + 4095) & ~(size_t)4095;
 
 	if (file->fake) {
@@ -1584,9 +1585,8 @@ void *xemac_mmap(void *addr, size_t len, int prot, int flags, int fd, uint64_t o
 	IOOptionBits options = kIOMapAnywhere;
 	if (!(prot & PROT_WRITE))
 		options |= kIOMapReadOnly;
-	/* VRAM through BAR2 (the kernel sets offset bit 63): write-combined like xe's VRAM mmaps. The default cache mode
-	 * for device memory is uncached, which held CPU writes into VRAM BOs at 56 MB/s. */
-	if (offset >> 63)
+	/* Match xeClientMemory for BAR2 and integrated WC system BOs. */
+	if (offset & INTELXE_MMAP_WC)
 		options |= kIOMapWriteCombineCache;
 	kern_return_t kr = IOConnectMapMemory64(file->conn, type, mach_task_self(), &at, &size, options);
 	if (kr != KERN_SUCCESS) {

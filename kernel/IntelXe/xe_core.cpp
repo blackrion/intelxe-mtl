@@ -42,6 +42,7 @@
 #include "uapi/intelxe_surfvram_kabi.h"
 #include "xe_fd.h"
 #include "xe_uapi_args.h"
+#include "xe_m1b.h"
 #include "xe_memregion.h"   // lnl: memory regions per platform (VRAM, system, stolen)
 #include "xe_tlbinval.h"
 #include "xe_bindq.h"   // rb8f: asynchronous binds, VMA user fences
@@ -210,6 +211,7 @@ static volatile int64_t gSysUsed;   // system-memory BOs (DRM_XE_MEM_REGION_CLAS
 static uint64_t gSysTotal;
 static uint32_t gRefClock, gGeomDss, gCompDss, gEuMask, gFfMode;
 static uint64_t gL3Mask;
+static uint32_t gGraphicsGmd;
 // kSlots 16-byte slots at GGTT seqnoG: dword 0 the completed seqno, 1 the seqno of the job that started last, 2 the
 // context's CTX_TIMESTAMP when it started (Linux keeps these in the LRC: seqno, start_seqno, ctx_job_timestamp),
 // rb7o: 3 on the media GT the ENGINE_ID register of the engine the last job started on (xe's utilization WA BB stores
@@ -2041,11 +2043,10 @@ int IntelXe::bringUp() {
 	}
 	gGeomDss = rd(XELP_GT_GEOMETRY_DSS_ENABLE);
 	gCompDss = rd(XEHP_GT_COMPUTE_DSS_ENABLE);
-	gEuMask = rd(XELP_EU_ENABLE);
-	uint32_t fuse3 = rd(0x9118);         // MIRROR_FUSE3: node enable 31:16, L3 mode pattern 7:4
-	gL3Mask = 0;
-	for (uint32_t b = 0; b < 16; b++)
-		if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
+	// Preserve the BMG descriptor ABI. MTL exposes only GT0.
+	gGraphicsGmd = discrete ? 0 : rd(GMD_ID);
+	gEuMask = xeEuMask(gXePlat->graphicsVerx100, rd(XELP_EU_ENABLE));
+	gL3Mask = xeL3Mask(gXePlat->graphicsVerx100, rd(0x9118), gFuse4);
 	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP and
 	// VS_HIT_MAX_VALUE 25:20 = 0x3f (Wa_14021490052, lrc tuning)
 	if (discrete) gFfMode = (rd(0x6210) & ~(0x3fu << 20)) | 1u << 16 | 1u << 15 | 0x3fu << 20;
@@ -2335,9 +2336,7 @@ static void costTlbDone(uint32_t seq) {
 // everywhere (Linux's operation, and this driver's before tlblite); 0 (default) = the policy above.
 int gTlbOp = 0;
 static uint32_t tlbOpBits(bool lite) {
-	const int v = gTlbOp;
-	const bool useLite = (v & 4) ? false : (v & 2) ? true : lite;
-	return ((v & 1) ? 0u : 1u << 31) | (useLite ? 1u << 8 : 0u);
+	return xeTlbOpBits(gXePlat->graphicsVerx100, lite, gTlbOp);
 }
 static bool tlbLiteOk(const XeVm *vm) { return gDeferJobs && gDeferAsync && vm && !vm->lr; }
 // lite: the caller's frees wait for the VM's jobs (tlbLiteOk)
@@ -2379,6 +2378,7 @@ int gTlbEveryBatch = 0;
 int gGpgpuPreempt = 3;
 int xeGpgpuPreemptSet(int v) {
 	if (!xeGpgpuKnobOk(v, gWmtpFused)) return EINVAL;
+	if (v && gXePlat && gXePlat->graphicsVerx100 < 2000) return EOPNOTSUPP;
 	IOLockLock(gSchedLock);
 	gGpgpuPreempt = v;
 	IOLockUnlock(gSchedLock);
@@ -3667,7 +3667,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		q->lrcLen >= ringSize + eng->lrcSize;
 	if (fromDefault) {
 		memcpy(l + ringSize + 0x1000, gDev->miscBytes() + goldenRcsOff + 0x1000, eng->lrcSize - 0x1000);
-		xeLrcFromDefault(regs);
+		xeLrcFromDefault(regs, gXePlat->graphicsVerx100);
 		gStats.lrcFromDefault++;
 	} else {
 		lrcSetOffsets(regs, xeLrcOffsets(gXePlat->graphicsVerx100, eng->drmClass), eng->base);
@@ -3702,6 +3702,11 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 			ring[n++] = 0x7304;                  // COMMON_SLICE_CHICKEN3
 			ring[n++] = (1u << 13) * 0x10001;    // DISABLE_STATE_CACHE_PERF_FIX (masked)
 		}
+	}
+	if (gXePlat->graphicsVerx100 == 1270 && eng->drmClass == 0) {
+		ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(1);
+		ring[n++] = xeMtlLrcWa.reg;
+		ring[n++] = xeMtlLrcWa.bits * 0x10001u;
 	}
 	// waaudit: lrc_setup DISABLE_WMTP_ON_UNSUPPORTED_HW (xe_hw_engine.c:361-367, in the default LRC of render and
 	// compute when XEHP_FUSE4 CFEG_WMTP_DISABLE is set): CS_CHICKEN1(base) GPGPU preemption at thread-group level. Here in
@@ -3755,8 +3760,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 static constexpr uint32_t PC_CMD_INV = 1u << 29, PC_TILE_FLUSH = 1u << 28, PC_STORE_INDEX = 1u << 21,
 	PC_CS_STALL = 1u << 20, PC_TLB_INV = 1u << 18, PC_QW_WRITE = 1u << 14, PC_RT_FLUSH = 1u << 12, PC_INSTR_INV = 1u << 11,
 	PC_TEX_INV = 1u << 10, PC_FLUSH_EN = 1u << 7, PC_DC_FLUSH = 1u << 5, PC_VF_INV = 1u << 4, PC_CONST_INV = 1u << 3,
-	PC_STATE_INV = 1u << 2, PC_DEPTH_FLUSH = 1u << 0, PC0_UNTYPED_DP_FLUSH = 1u << 11, PC0_L3_RO_INV = 1u << 10,
-	PC0_HDC_FLUSH = 1u << 9;
+	PC_STATE_INV = 1u << 2, PC_DEPTH_FLUSH = 1u << 0, PC0_L3_RO_INV = 1u << 10;
 // PIPE_CONTROL_3D_ENGINE_FLAGS (the ones our sequences use): not on compute queues
 static constexpr uint32_t PC_3D_ENGINE = PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_TILE_FLUSH | PC_VF_INV | 1u << 13 | 1u << 1 |
 	1u << 17 | 1u << 25 | 1u << 19;
@@ -3885,7 +3889,7 @@ static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flus
 		if (compute) f1 &= ~PC_3D_ENGINE;
 		n = pipeControl(dw, n, f1 & PC_VF_INV ? PC0_L3_RO_INV : 0, f1, 0x34 * 4, 0);
 		// catpatch: the GPGPU preemption level, with the command streamer stalled by the PIPE_CONTROL above (3 dwords)
-		if (preemptLri && gGpgpuPreempt && !compute && !q->kernel) {
+		if (gXePlat->graphicsVerx100 >= 2000 && preemptLri && gGpgpuPreempt && !compute && !q->kernel) {
 			n = xeGpgpuLri(dw, n, gGpgpuPreempt);
 			gGpgpuLris++;
 		}
@@ -3961,7 +3965,7 @@ static uint32_t jobPost(const XeQueue *q, const uint32_t *inl, uint32_t nInl, ui
 		// implies from MTL on; CS_STALL holds the command streamer until the flush has completed
 		uint32_t f1 = PC_TILE_FLUSH | PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH | PC_FLUSH_EN | PC_CS_STALL;
 		if (compute) f1 &= ~PC_3D_ENGINE;
-		n = pipeControl(dw, n, PC0_HDC_FLUSH | PC0_UNTYPED_DP_FLUSH, f1, 0, 0);
+		n = pipeControl(dw, n, xeRenderFlush0(gXePlat->graphicsVerx100), f1, 0, 0);
 		if (jt) jtSrm(dw, n, jt + 12);
 		if (postG) post();
 		else if (hasUf) ufence();
@@ -7544,8 +7548,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 			// which xe sets unconditionally (xe_query.c query_config): DRM_IOCTL_XE_MADVISE purgeable state (vmMadvise).
 			// Not HAS_CPU_ADDR_MIRROR (no SVM / fault mode).
 			r.info[DRM_XE_QUERY_CONFIG_FLAGS] = (gXePlat->isDgfx ? DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM : 0) |
-				DRM_XE_QUERY_CONFIG_FLAG_HAS_NO_COMPRESSION_HINT |
-				DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY | DRM_XE_QUERY_CONFIG_FLAG_HAS_DISABLE_STATE_CACHE_PERF_FIX |
+				xeConfigHints(gXePlat->graphicsVerx100) | DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY |
 				DRM_XE_QUERY_CONFIG_FLAG_HAS_PURGING_SUPPORT;
 			r.info[DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT] = 0x1000;
 			r.info[DRM_XE_QUERY_CONFIG_VA_BITS] = gXePlat->vaBits;
@@ -7559,8 +7562,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 			r.g[0].reference_clock = gRefClock;
 			r.g[0].near_mem_regions = xePlatformNearMemRegions(gXePlat);   // VRAM (bit 1) on BMG, system memory on an iGPU
 			r.g[0].far_mem_regions = xePlatformFarMemRegions(gXePlat);
-			r.g[0].ip_ver_major = gXePlat->graphicsVerx100 / 100;   // xe reads GMD_ID; the descriptor's IP (20.01)
-			r.g[0].ip_ver_minor = gXePlat->graphicsVerx100 % 100;
+			xeGtIp(r.g[0], gGraphicsGmd, gXePlat->graphicsVerx100);
 			if (gVideoWanted && gDev->mediaUp()) {   // the standalone media GT (xe_query.c query_gt_list), 13.01
 				r.g[1] = r.g[0];
 				r.g[1].type = DRM_XE_QUERY_GT_TYPE_MEDIA;
@@ -7589,7 +7591,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 			memcpy(r.cm, &gCompDss, 4);
 			r.l = {0, DRM_XE_TOPO_L3_BANK, 8};
 			memcpy(r.lm, &gL3Mask, 8);
-			r.e = {0, DRM_XE_TOPO_SIMD16_EU_PER_DSS, 8};
+			r.e = {0, xeEuType(gXePlat->graphicsVerx100), 8};
 			memcpy(r.em, &gEuMask, 4);
 			return answer(q, &r, sizeof(r));
 		}
@@ -9330,6 +9332,7 @@ static void pinChange(XeBo *bo, SInt32 d) {
 // needed (nothing pinned). runs == nullptr (v1): the range must be one physical run (*dpa).
 int xeScanoutPin(void *task, uint64_t va, uint64_t size, uint64_t *dpa, void **pin, IntelXeDpaRun *runs, uint32_t maxRuns,
 	uint32_t *nRuns) {
+	if (!gXePlat || !gXePlat->isDgfx) return ENODEV;
 	const uint64_t vmSize = xePlatformVmSize(gXePlat);
 	va &= vmSize - 1;   // vkGetBufferDeviceAddress is canonical (intel_canonical_address); binds are not
 	// size > the VM: no frame is that large, and a size near 2^64 would round below to 0 (a zero-length pin whose runs[0]
@@ -9860,6 +9863,7 @@ int xeResume() {
 // Scan-out and cursor buffers: contiguous VRAM inside the BAR window (the display reads it through GGTT PTEs IntelXeFB
 // writes, the CPU through BAR2), held by a kernel BO until freed; zeroed by the copy engine if asked (waited for).
 int xeDispVramAlloc(uint64_t size, uint32_t flags, uint64_t *dpa, void **cookie) {
+	if (!gXePlat || !gXePlat->isDgfx) return ENODEV;
 	if (!gDev->up) return ENXIO;
 	if (!size || size > (1ull << 30)) return EINVAL;
 	auto *bo = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
@@ -10200,6 +10204,7 @@ static void svPutLocked(SurfVram *e, XeBo **drop) {   // gSVLock: the last refer
 }
 // NMXAccel -> IntelXe: the entry of (sid, plane), made if absent (pinned VRAM, cleared); one reference for the caller.
 int xeSurfAdopt(IntelXeSurfAdopt *a) {
+	if (!gXePlat || !gXePlat->isDgfx) return ENODEV;
 	if (!a || a->version != INTELXE_SV_KABI_VERSION || !a->sid || !a->size || !svInit()) return EINVAL;
 	if (!gDev || !gDev->up || !gClearOk) { gSVQ.adoptNoDev++; svEv('X', a->sid, (uint32_t)(a->size >> 10), ENXIO, 0, 0, "no device"); return ENXIO; }
 	IOLockLock(gSVLock);
@@ -10506,6 +10511,7 @@ int xeDispCheck(char *out, size_t len) {
 // copied by the copy engine into dst (kernel memory), for scan-out buffers outside the CPU's BAR2 window (the Metal
 // plugin's scan-out BOs live above it). Raw bytes through the plain identity; the surface-copy window and lock.
 int xeVramRead(uint64_t dpa, uint64_t len, void *dst) {
+	if (!gXePlat || !gXePlat->isDgfx) return ENODEV;
 	if (!dst || !len || ((dpa | len) & 0xfff) || len > (64ull << 20) || dpa + len > vramEnd) return EINVAL;
 	if (!gDev || !gDev->up || gDev->suspended || !gMigQ || !gMigVm || !svInit()) return ENXIO;
 	IOBufferMemoryDescriptor *md = gDev->allocSys(len, false);
@@ -11115,6 +11121,7 @@ int xeIoctl(XeClientState *c, uint32_t request, uint64_t arg) {
 	if ((request & IOC_IN) && getUser(arg, buf, len)) return EFAULT;
 	if (request == DRM_IOCTL_INTELXE_SURFACE_VRAM || request == DRM_IOCTL_INTELXE_SURFACE_VRAM2 ||
 		request == DRM_IOCTL_INTELXE_SURFACE_DIRTY) {   // no client lock: see surfVramIoctl
+		if (!gXePlat->isDgfx) return ENODEV;
 		int err = gDev->up ? surfVramIoctl(c, request, buf) : ENXIO;
 		if (!err && (request & IOC_OUT) && putUser(arg, buf, len)) err = EFAULT;
 		return err;
@@ -11177,7 +11184,7 @@ static int queueProps(uint64_t ext, uint16_t cls, QueueProps *p) {
 			case DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_QUEUE_PRIORITY:
 				return EINVAL;
 			case DRM_XE_EXEC_QUEUE_SET_DISABLE_STATE_CACHE_PERF_FIX:
-				if (cls != DRM_XE_ENGINE_CLASS_RENDER) return EOPNOTSUPP;
+				if ((err = xeStateCachePropertyCheck(gXePlat->graphicsVerx100, cls))) return err;
 				p->stateCacheFix = sp.value != 0;
 				break;
 		}
@@ -11541,12 +11548,12 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			auto *g = reinterpret_cast<drm_get_cap *>(buf);
 			g->value = g->capability == DRM_CAP_SYNCOBJ || g->capability == DRM_CAP_SYNCOBJ_TIMELINE ||
 				g->capability == INTELXE_CAP_SURFACE_FENCES;
-			if (g->capability == INTELXE_CAP_SURFACE_VRAM) g->value = gSurfVram > 0 ? (uint64_t)gSurfVram : 0;
+			if (g->capability == INTELXE_CAP_SURFACE_VRAM) g->value = gXePlat->isDgfx && gSurfVram > 0 ? (uint64_t)gSurfVram : 0;
 			// WindowServer reads tiled backings (SURFACE_VRAM2). A plain read: this runs under the client lock, which
 			// gClientsLock comes before (lock order), and the answer is a hint taken again at each swapchain.
 			if (g->capability == INTELXE_CAP_STATUS_PAGE) g->value = kStatusPageType;
 			if (g->capability == INTELXE_CAP_SURFACE_VRAM_LAYOUT)
-				g->value = gSurfVram >= 2 && *static_cast<XeClientState *volatile *>(&gSVLayoutReader) != nullptr;
+				g->value = gXePlat->isDgfx && gSurfVram >= 2 && *static_cast<XeClientState *volatile *>(&gSVLayoutReader) != nullptr;
 			// rb7t: object fds, only while debug.intelxe.fds is 1 (0: as before, the caps read 0 and the ioctls ENOTTY)
 			if (g->capability == INTELXE_CAP_FD_OBJECTS) g->value = gFds ? 1 : 0;
 			if (g->capability == DRM_CAP_PRIME) g->value = gFds ? DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT : 0;
@@ -11735,7 +11742,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			// the state), but nothing moves and no map is made; the mapping itself is refused while it is not WILLNEED
 			// (xe_gem_object_mmap: DONTNEED EBUSY, purged EINVAL; see xeClientMemory)
 			if (bo->purgeTrack && bo->purgeState != kMadvWillneed) {
-				m->offset = (uint64_t)m->handle << 12;
+				m->offset = xeMmapOffset(m->handle, xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC));
 				break;
 			}
 			// outside the BAR window: it moves in now (xe_bo_migrate on a CPU fault); from here on it stays (mapped). A
@@ -11766,7 +11773,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				if (!(bo = static_cast<XeBo *>(c->bos.get(m->handle)))) return ENOENT;
 			}
 			if (!bo->vram) {   // system memory: its own pages, one descriptor (bo->sys) for every map, found by handle
-				m->offset = (uint64_t)m->handle << 12;
+				m->offset = xeMmapOffset(m->handle, xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC));
 				break;
 			}
 			// The CPU must not see the VRAM before its clear has landed (a CPU fault waits for the BO's kernel fences).
@@ -11782,7 +11789,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			// Bit 63 tells xemac_mmap to ask for a write-combined mapping: IOConnectMapMemory64's caller picks the cache
 			// mode (kIOMapUserOptionsMask covers it), and BAR2 defaults to uncached. The cookie (XeCpuMap) is bits 43:12,
 			// the IOConnectMapMemory64 type.
-			m->offset = (uint64_t)cookie << 12 | 1ull << 63;
+			m->offset = xeMmapOffset(cookie, true);
 			break;
 		}
 		case DRM_IOCTL_XE_VM_CREATE: {
@@ -11882,7 +11889,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			if (!len || len > 9) return EINVAL;
 			drm_xe_engine_class_instance eci, place[9];
 			if ((err = getUser(e->instances, &eci, sizeof(eci)))) return err;
-			if (eci.gt_id > 1) return EINVAL;   // xe_device_get_gt
+			if (eci.gt_id > 1 || (eci.gt_id && !gXePlat->isDgfx)) return EINVAL;   // xe_device_get_gt
 			if (eci.engine_class == DRM_XE_ENGINE_CLASS_VM_BIND) {
 				if (e->width != 1 || e->num_placements != 1 || eci.engine_instance) return EINVAL;
 				if (!c->vms.get(e->vm_id)) return ENOENT;

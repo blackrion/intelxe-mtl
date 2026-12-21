@@ -53,21 +53,21 @@ check_bundle() {
     (cd "$bundle" && shasum -a 256 -c SHA256SUMS.txt)
     if [[ $cmd != stage1 ]]; then
         [[ -f $bundle/GPUBundles/nvmtl/intel_icd.json ]] || die "Missing ICD"
-        names="$names NMXAccel NVMTLDriver libvulkan_intel.dylib"
+        names="$names NMXAccel NVMTLDriver"
+        [[ -f $bundle/GPUBundles/nvmtl/libvulkan_intel.dylib ]] || die "Missing libvulkan_intel.dylib"
+        for path in "$bundle"/GPUBundles/nvmtl/*.dylib; do
+            [[ -f $path ]] && file -b "$path" | grep -E 'Mach-O.*x86_64' || die "Expected x86_64 Mach-O: $path"
+            codesign --verify --deep --strict "$path"
+        done
         [[ $cmd == stage2 ]] || names="$names IntelXeFB NMXAGDC"
     fi
     for name in $names; do
         case $name in
             NVMTLDriver) path=$bundle/GPUBundles/$name.bundle ;;
-            *.dylib) path=$bundle/GPUBundles/nvmtl/$name ;;
             *) path=$bundle/kexts/$name.kext ;;
         esac
         binary=$path/Contents/MacOS/$name
-        if [[ $name == *.dylib ]]; then
-            binary=$path
-        else
-            plutil -lint "$path/Contents/Info.plist"
-        fi
+        plutil -lint "$path/Contents/Info.plist"
         [[ -f $binary ]] && file -b "$binary" | grep x86_64 || die "Missing x86_64 binary $binary"
         [[ $name == IntelXe ]] || codesign --verify --deep --strict "$path"
     done
@@ -107,11 +107,22 @@ if stage == "stage3" and not any(
         "IntelXeFramebuffer" in (child.get("IOObjectClass"), child.get("IOClass"), child.get("IORegistryEntryName"))
         for n in devices for child in walk(n.get("IORegistryEntryChildren", []))):
     sys.exit("IntelXeFramebuffer missing on 8086:7D55")
+if stage == "stage3":
+    for node in walk(devices):
+        if not matches(node) and "NMXAccel" not in (
+                node.get("IOObjectClass"), node.get("IOClass"), node.get("IORegistryEntryName")):
+            continue
+        cores = node.get("gpu-core-count")
+        if type(cores) is int and cores > 0:
+            print("gpu-core-count:", cores)
+            break
+    else:
+        sys.exit("Missing positive gpu-core-count on 8086:7D55 or NMXAccel")
 print("Found PCI 8086:7D55")' "$1"
 }
 
 verify() {
-    local name names=IntelXe args heads
+    local name names=IntelXe args heads sensors state path
     args=$(sysctl -n kern.bootargs)
     check_pci "$stage"
     modules=$(kmutil showloaded)
@@ -134,6 +145,17 @@ verify() {
         stage3)
             [[ " $args " == *" -intelxe_allow_mtl "* && " $args " == *" -intelxefb_allow_mtl "* &&
                " $args " != *" -intelxe_nofb "* ]] || die "Wrong stage3 boot-args"
+            sensors=$(sysctl debug.intelxe.sensors)
+            echo "$sensors"
+            [[ $sensors != *unavailable* ]] || die "IntelXe sensors unavailable"
+            state=$(sysctl debug.intelxe.state)
+            echo "Media GT1 status"
+            grep -E 'media GT|HuC|VCS' <<<"$state" || echo "No media status reported"
+            echo "Installed nvmtl dylibs"
+            for path in "${root%/}"/Library/GPUBundles/nvmtl/*.dylib; do
+                if [[ -f $path ]]; then echo "${path##*/}"; fi
+            done
+            [[ -f $root/Library/LaunchDaemons/io.github.yusufklncc.intelxe.guard.plist ]] || die "Missing intelxe-guard plist"
             sysctl debug.intelxefb_pacing
             if heads=$(LC_ALL=C sysctl debug.nmxaccel_heads 2>&1); then
                 echo "$heads"
@@ -354,19 +376,29 @@ if apply:
 full = stage != 'stage1'
 base = store if full else efi / 'intelxe-mtl-backups'
 targets = {'config.plist': config, 'IntelXe.kext': oc / 'Kexts/IntelXe.kext'}
+guard_label = 'io.github.yusufklncc.intelxe.guard'
+guard_script = Path('Application Support/intelxe-mtl/intelxe-guard.sh')
+guards = {'intelxe-guard.plist': lib / 'LaunchDaemons' / (guard_label + '.plist'),
+          'intelxe-guard.sh': lib / guard_script}
 if full:
     for name in ('IntelXeFB.kext', 'NMXAccel.kext', 'NMXAGDC.kext'):
         targets[name] = lib / 'Extensions' / name
     for name in ('NVMTLDriver.bundle', 'NVMTLDriverLib.bundle', 'NVMTLDriver.use-library',
                  'nvmtl', 'nvmtl-allow.txt'):
         targets[name] = lib / 'GPUBundles' / name
-files = {'config.plist', 'nvmtl-allow.txt', 'NVMTLDriver.use-library'}
+    targets.update(guards)
+files = set(guards) | {'config.plist', 'nvmtl-allow.txt', 'NVMTLDriver.use-library'}
 for name, path in list(targets.items()) + [('backup', base)]:
     safe_path(root if lib in path.parents else efi, path)
     if path.exists():
         require(path.is_file() if name in files else path.is_dir(), path)
 print('Applying' if apply else 'Dry run:', cmd)
 if rollback:
+    if full:
+        # Snapshots predating guard management have no guard entries.
+        for name in guards:
+            if name not in meta['present']:
+                del targets[name]
     require(set(meta['present']) == set(targets), 'Incomplete snapshot metadata')
     print('Restore', snap)
     sources = {}
@@ -388,6 +420,35 @@ else:
             remove = cmd == 'stage2' and name in ('IntelXeFB.kext', 'NMXAGDC.kext')
             sources[name] = None if remove else bundle / 'kexts' / name
     if full:
+        if stage == 'stage3':
+            sources['intelxe-guard.plist'] = plistlib.dumps(dict(
+                Label=guard_label, RunAtLoad=True,
+                ProgramArguments=['/bin/sh', str(Path('/Library') / guard_script)]))
+            sources['intelxe-guard.sh'] = br"""#!/bin/sh
+# intel-gpu-macos-driver: writes the boot guard's "cleared" to NVRAM from userspace (see install.sh, guard_install)
+i=0
+while [ $i -lt 40 ]; do
+    # a held boot on the firmware framebuffer (IntelXe.kext 0.1.5 and later): IntelXeFB does not start, nothing to clear;
+    # the hold stays in intelxe-accel-off until it is cleared (IntelXe Manager, or nvram intelxe-accel-off=ok intelxe-guard=ok)
+    if /usr/sbin/sysctl -n debug.intelxe.bootguard 2>/dev/null | /usr/bin/grep -qx 'display=firmware'; then
+        /usr/bin/logger -t intelxe-guard "held boot on the firmware framebuffer: nothing to clear ($(/usr/sbin/sysctl -n debug.intelxe.bootguard 2>/dev/null | /usr/bin/grep -E '^(held_by|reason)=' | /usr/bin/tr '\n' ' '))"
+        exit 0
+    fi
+    g=$(/usr/sbin/ioreg -rd1 -c IntelXeFramebuffer | /usr/bin/sed -n 's/.*"IntelXeFBGuard" = "\(.*\)"/\1/p' | /usr/bin/head -1)
+    case "$g" in
+        cleared*)
+            /usr/sbin/nvram intelxe-guard=ok
+            /usr/sbin/nvram intelxe-guard-cleared="$(/bin/date +%Y%m%d-%H%M%S)"   # a new value each boot, so a write happens
+            /usr/bin/logger -t intelxe-guard "boot guard cleared in NVRAM ($g)"
+            exit 0;;
+    esac
+    /bin/sleep 15
+    i=$((i + 1))
+done
+/usr/bin/logger -t intelxe-guard "the boot guard did not clear within 10 minutes (IntelXeFBGuard: ${g:-none})"
+"""
+        else:
+            sources.update(dict.fromkeys(guards))
         gpu = bundle / 'GPUBundles'
         sources['NVMTLDriverLib.bundle'] = None
         system_driver = Path('/System/Library/Extensions/NVMTLDriver.bundle')
@@ -406,6 +467,8 @@ for name, src in sources.items():
         require(src.is_file() if name in files else src.is_dir(), 'Missing or invalid ' + str(src))
     if name == 'config.plist':
         print('Replace', config)
+    elif name in guards and isinstance(src, bytes):
+        print('Install', targets[name])
     else:
         print(targets[name], '<-', src if src is not None else 'remove')
 extensions_changed = full and any(
@@ -456,8 +519,8 @@ def deploy():
             if isinstance(src, bytes):
                 new.write_bytes(src)
                 if not on_efi:
-                    new.chmod(0o644)
-                if name == 'config.plist':
+                    new.chmod(0o755 if name == 'intelxe-guard.sh' else 0o644)
+                if name in ('config.plist', 'intelxe-guard.plist'):
                     lint(new)
             elif src:
                 copy(src, new, on_efi)

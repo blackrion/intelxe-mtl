@@ -3,6 +3,7 @@ set -euo pipefail
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 source_cli=$(cd "$(dirname "$0")" && pwd)/xe-mtl.sh
+sed -n "/<<'GUARD'$/,/^GUARD$/p" "$(dirname "$source_cli")/../../release/install.sh" | sed '1d;$d' > "$temp/expected-guard"
 cd "$temp"
 mkdir -p tools/{mtl,report} bin root efi/EFI/OC/Kexts artifacts/{tests,kexts,GPUBundles/nvmtl}
 cp "$source_cli" tools/mtl/
@@ -13,6 +14,8 @@ mkdir "$oc/Kexts/UEFIGraphicsFB.kext"
 config=$oc/config.plist
 ext=root/Library/Extensions
 gpu=root/Library/GPUBundles
+guard_plist=root/Library/LaunchDaemons/io.github.yusufklncc.intelxe.guard.plist
+guard_sh='root/Library/Application Support/intelxe-mtl/intelxe-guard.sh'
 store='root/Library/Application Support/intelxe-mtl-backups'
 cat > bin/mock <<'MOCK'
 #!/bin/bash
@@ -40,14 +43,19 @@ case ${0##*/} in
         esac ;;
     nvram) echo 'boot-args unrelated' ;;
     ioreg) cat registry ;;
-    file) echo x86_64 ;;
-    codesign) [[ $1 == --verify && $2 == --deep && $3 == --strict && -z $BAD_SIGNATURE ]] ;;
+    launchctl) touch launchctl-called; exit 1 ;;
+    file)
+        if [[ ${2##*/} == "$BAD_BINARY" ]]; then echo "$BAD_FORMAT"
+        else echo "Mach-O 64-bit dynamically linked shared library x86_64"; fi ;;
+    codesign) [[ $1 == --verify && $2 == --deep && $3 == --strict && $BAD_SIGNATURE != 1 && ${4##*/} != "$BAD_SIGNATURE" ]] ;;
     csrutil|xattr) echo "$*" ;;
     sw_vers) echo 26.0 ;;
     uname) echo x86_64 ;;
     id) echo "$MOCK_UID" ;;
     sysctl)
         if [[ $* == '-n kern.bootargs' ]]; then echo "$ARGS"
+        elif [[ $1 == debug.intelxe.sensors ]]; then echo "sensors: ${SENSORS:-42 C}"
+        elif [[ $1 == debug.intelxe.state ]]; then printf 'other state\nmedia GT1\nHuC ready\nVCS active\n'
         elif [[ $1 == debug.nmxaccel_heads && -n $DENIED ]]; then
             echo 'Operation not permitted' >&2; exit 1
         else echo "$*"; fi ;;
@@ -56,7 +64,7 @@ case ${0##*/} in
 esac
 MOCK
 chmod +x bin/mock
-for name in kmutil nvram ioreg file codesign csrutil sysctl id sw_vers uname xattr; do ln -s mock bin/$name; done
+for name in launchctl kmutil nvram ioreg file codesign csrutil sysctl id sw_vers uname xattr; do ln -s mock bin/$name; done
 for name in mtl_smoke mtl_cube_read; do cp bin/mock artifacts/tests/$name; done
 echo 'touch "$3/collected"' > tools/report/collect-macos.sh
 for name in IntelXe IntelXeFB NMXAccel NMXAGDC NVMTLDriver; do
@@ -66,6 +74,8 @@ for name in IntelXe IntelXeFB NMXAccel NMXAGDC NVMTLDriver; do
     echo '<plist version="1.0"><dict/></plist>' > "$path/Contents/Info.plist"
     echo "$name" > "$path/Contents/MacOS/$name"
 done
+video=(libintelxeav1dec.dylib libintelxevenc.dylib libavcodec.63.dylib libavutil.61.dylib)
+for name in "${video[@]}"; do echo "$name" > "artifacts/GPUBundles/nvmtl/$name"; done
 echo anv > artifacts/GPUBundles/nvmtl/libvulkan_intel.dylib
 echo '{}' > artifacts/GPUBundles/nvmtl/intel_icd.json
 (cd artifacts && find kexts GPUBundles -type f -exec shasum -a 256 {} + > SHA256SUMS.txt)
@@ -116,8 +126,21 @@ check_stage() {
             else diff -r "artifacts/kexts/$name.kext" "$ext/$name.kext"; fi
         done
         if [[ $1 == stage2 ]]; then
+            [[ ! -e $guard_plist && ! -e $guard_sh ]]
             printf '%s\n' mtl_smoke mtl_cube_read xlate_check mtl_bind mtl_props mtl_f32filter mtl_timestamps mtl_gpu_icb mtl4_e2e > expected
         else
+            plutil -lint "$guard_plist"
+            cmp expected-guard "$guard_sh"
+            [[ -x $guard_sh ]]
+            python3 - "$guard_plist" "$guard_sh" <<'PY'
+import os, plistlib, stat, sys
+plist, script = sys.argv[1:]
+assert stat.S_IMODE(os.stat(script).st_mode) == 0o755
+assert stat.S_IMODE(os.stat(plist).st_mode) == 0o644
+with open(plist, 'rb') as f:
+    assert plistlib.load(f) == dict(Label='io.github.yusufklncc.intelxe.guard', RunAtLoad=True,
+        ProgramArguments=['/bin/sh', '/Library/Application Support/intelxe-mtl/intelxe-guard.sh'])
+PY
             printf '%s\n' mtl_smoke mtl_cube_read xlate_check '!WindowServer' '!*' > expected
         fi
         cmp expected "$gpu/nvmtl-allow.txt"
@@ -129,13 +152,26 @@ registry() {
 import plistlib, sys
 gpu = {'vendor-id':bytes.fromhex('86800000'), 'device-id':bytes.fromhex('557d0000')}
 ready = dict(IntelXeReady=True, IORegistryEntryChildren=[dict(IOObjectClass='IntelXeFramebuffer')])
-if sys.argv[1]=='matched':
+if sys.argv[1]!='wrong':
     gpu.update(ready)
+if sys.argv[1]=='matched':
+    gpu['gpu-core-count']=8
+elif sys.argv[1]=='accel':
+    gpu['IORegistryEntryChildren'].append({'IOClass':'NMXAccel','gpu-core-count':8})
+else:
+    gpu['gpu-core-count']=0
+ready['gpu-core-count']=8
 plistlib.dump([gpu, ready],sys.stdout.buffer)
 PY
 }
 registry matched
 run_cli check > checks
+for name in "${video[@]}" libvulkan_intel.dylib; do
+    BAD_BINARY=$name BAD_FORMAT="Mach-O arm64" reject run_cli check
+    grep -F "Expected x86_64 Mach-O:" error.log
+    BAD_BINARY=$name BAD_FORMAT="ASCII x86_64" reject run_cli stage2 --apply
+    BAD_SIGNATURE=$name reject run_cli stage3 --apply
+done
 echo bad >> artifacts/GPUBundles/nvmtl/intel_icd.json
 reject run_cli check
 reject run_cli stage2 --apply
@@ -209,11 +245,27 @@ for stage in stage1 stage2 stage3; do
             MODULES="$MODULES org.IntelXeFB org.NMXAGDC"
             reject run_cli verify stage3
             ARGS='-intelxe_allow_mtl -intelxefb_allow_mtl'
+            registry zero
+            reject run_cli verify stage3
+            grep gpu-core-count error.log
+            registry accel
+            SENSORS=unavailable reject run_cli verify stage3
+            grep unavailable error.log
+            mv "$guard_plist" hidden
+            reject run_cli verify stage3
+            grep 'Missing intelxe-guard' error.log
+            mv hidden "$guard_plist"
             export DENIED=1
             MOCK_UID=0 reject run_cli verify stage3 ;;
     esac
     run_cli verify "$stage" > verify.log 2>verify.err
-    if [[ $stage == stage3 ]]; then grep Warning verify.err; fi
+    if [[ $stage == stage3 ]]; then
+        grep Warning verify.err
+        for line in "gpu-core-count: 8" "sensors: 42 C" "media GT1" "HuC ready" "VCS active" "${video[@]}"; do
+            grep -Fx "$line" verify.log
+        done
+        registry matched
+    fi
     case $stage in
         stage1)
             [[ ! -e root/Library && -f efi/.xe-mtl.lock ]]
@@ -268,7 +320,7 @@ diff -r saved-ext "$ext"
 diff -r saved-gpu "$gpu"
 diff -r saved-oc "$oc"
 check_stage stage3
-# The failed deployment left the stage 3 rollback pointer intact.
+# The stage 3 snapshot recorded both guards as absent, so rollback removes them.
 preview rollback --backup "$third"
 run_cli rollback --backup "$third" --apply > log
 check_stage stage2
@@ -277,10 +329,33 @@ run_cli stage3 --apply > log
 check_stage stage3
 run_cli stage2 --apply > log
 check_stage stage2
+# The stage 2 snapshot recorded both guards as present, so rollback restores them.
 "$cli" rollback --apply --root root --skip-auxkc > log
 check_stage stage3
 cmp third.plist "$config"
+# Legacy snapshots can omit guard entries, but never a core target.
+python3 - "$second/snapshot.json" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+meta = json.loads(path.read_text())
+for key in ('intelxe-guard.sh', 'intelxe-guard.plist'):
+    assert meta['present'].pop(key) is False
+Path('legacy.json').write_text(json.dumps(meta))
+del meta['present']['nvmtl']
+path.write_text(json.dumps(meta))
+PY
+reject run_cli rollback --backup "$second" --apply
+grep 'Incomplete snapshot metadata' error.log
+mv legacy.json "$second/snapshot.json"
+# A legacy snapshot leaves independently installed guards untouched.
+echo independent-plist > independent.plist
+echo independent-script > independent.sh
+cp independent.plist "$guard_plist"
+cp independent.sh "$guard_sh"
 run_cli rollback --backup "$second" --apply > log
+cmp independent.plist "$guard_plist"
+cmp independent.sh "$guard_sh"
 plutil -lint "$config"
 python3 fixture.py stage1
 [[ -f $oc/Kexts/IntelXe.kext/old ]]
@@ -347,4 +422,5 @@ grep 'Original retained at' error.log
 test -f "$ext"/*/old/sentinel
 test -d "$ext/IntelXeFB.kext"
 test -d "$ext/NMXAGDC.kext"
+[[ ! -e launchctl-called ]]
 echo 'All offline tests passed'

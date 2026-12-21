@@ -190,8 +190,9 @@ int ggttRangeAlloc(uint64_t size, uint64_t align, bool fixed, uint32_t *addr) {
 	size = (size + 0xfff) & ~0xfffull;
 	if (!align || (align & (align - 1))) align = 0x1000;
 	if (!size || gGgttN == sizeof(gGgtt) / sizeof(gGgtt[0])) return ENOSPC;
-	uint64_t at = fixed ? *addr : kGgttDispStart;
-	if (fixed && ((at & 0xfff) || at < kGgttDispStart || at + size > kGgttDispEnd)) return EINVAL;
+	const uint64_t floor = gXePlat && !gXePlat->isDgfx ? lrcLayout().end() : kGgttDispStart;
+	uint64_t at = fixed ? *addr : floor;
+	if (fixed && ((at & 0xfff) || at < floor || at + size > kGgttDispEnd)) return EINVAL;
 	for (;;) {
 		at = (at + align - 1) & ~(align - 1);
 		if (at + size > kGgttDispEnd) return ENOSPC;

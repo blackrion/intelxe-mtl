@@ -85,6 +85,10 @@ static inline XeStolenIgfx xeStolenDecodeIgfx(uint32_t ggc, uint64_t stolenReser
 		uint64_t gscpsmiBase) {
 	XeStolenIgfx s = {};
 	s.gpuBase = 8ull << 20;
+	if (bar2Len > ~bar2Start || bar2Start > ~0ull - s.gpuBase) {
+		s.why = "BAR2 address overflow";
+		return s;
+	}
 	s.ioBase = bar2Start + s.gpuBase;
 	if (((ggc >> 6) & 3) != 3) {
 		s.why = "GGC.GGMS is not 3 (8 MB of GSM)";
@@ -109,6 +113,7 @@ static inline XeStolenIgfx xeStolenDecodeIgfx(uint32_t ggc, uint64_t stolenReser
 	uint64_t size = s.gmsBytes - s.wopcmBytes;
 	// Wa_14019821291: a GSCPSMI_BASE inside the DSM (bits 5:0 masked) marks the part from there up as reserved
 	const uint64_t psmi = gscpsmiBase & ~0x3full;
+	if (size > ~s.ioBase) { s.why = "DSM address overflow"; return s; }
 	if (psmi >= s.ioBase && psmi < s.ioBase + size) {
 		s.psmiBytes = s.ioBase + size - psmi;
 		size = psmi - s.ioBase;
@@ -124,3 +129,42 @@ static inline XeStolenIgfx xeStolenDecodeIgfx(uint32_t ggc, uint64_t stolenReser
 	s.size = size;
 	return s;
 }
+
+// Private DSM offsets. Firmware reservations are permanent, even with an exact free.
+struct XeStolenRanges {
+	struct Range { uint64_t off, len; bool firmware; };
+	Range ranges[128];
+	uint64_t bytes;
+	unsigned count;
+
+	void reset(const XeStolenIgfx &s) {
+		count = 0;
+		bytes = s.size & ~4095ull;
+	}
+	bool insert(uint64_t off, uint64_t len, bool firmware) {
+		if (!len || ((off | len) & 4095) || off > bytes || len > bytes - off || count == 128) return false;
+		unsigned i = 0;
+		while (i < count && ranges[i].off + ranges[i].len <= off) ++i;
+		if (i < count && ranges[i].off < off + len) return false;
+		for (unsigned j = count++; j > i; --j) ranges[j] = ranges[j - 1];
+		ranges[i] = {off, len, firmware};
+		return true;
+	}
+	bool alloc(uint64_t len, uint64_t &off) {
+		uint64_t at = 0;
+		for (unsigned i = 0; i < count && len > ranges[i].off - at; ++i)
+			at = ranges[i].off + ranges[i].len;
+		if (!insert(at, len, false)) return false;
+		off = at;
+		return true;
+	}
+	bool release(uint64_t off, uint64_t len) {
+		for (unsigned i = 0; i < count; ++i) {
+			if (ranges[i].off != off || ranges[i].len != len || ranges[i].firmware) continue;
+			--count;
+			for (; i < count; ++i) ranges[i] = ranges[i + 1];
+			return true;
+		}
+		return false;
+	}
+};

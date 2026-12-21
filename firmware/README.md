@@ -1,13 +1,16 @@
 # Firmware
 
-IntelXe.kext builds two of Intel's firmware images into its binary:
+IntelXe.kext requires three pinned images, including the Meteor Lake GuC with `--no-probe-guc`.
 
 | File | Version | sha256 |
 |---|---|---|
+| `mtl_guc_70.bin` | GuC 70.53.0 | `7794f0b6abe5fcd9c6f47035dafe2199f30a6e7d230bd5a53fbf8005a60e5911` |
 | `bmg_guc_70.bin` | GuC 70.72.1 | `de81c75f46a127c33cd59f604d800e9ffc7ed3495967ba0d8767cd6985ab398b` |
 | `bmg_huc.bin` | HuC 8.2.10 (GSC CPD layout) | `747452aa8c4ed7760c68a80f3d913eafde9304d6f4db481e3f2aebb0a818bf15` |
 
-Both come from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`xe/`). They are redistributable under `LICENSE.xe`, which is copied here unmodified from linux-firmware's `LICENSES/LICENSE.xe`.
+The two Battlemage images come from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`xe/`). They are redistributable under `LICENSE.xe`, which is copied here unmodified from linux-firmware's `LICENSES/LICENSE.xe`.
+
+The Meteor Lake GuC comes from `i915/` under `LICENSE.i915`. XeProbe shares this image with the opt-in IntelXe-MTL personality.
 
 The blobs themselves are **not committed**. To get them, run:
 
@@ -38,9 +41,9 @@ image per family to linux-firmware tag `20261019`:
 
 ```sh
 firmware/fetch.sh --probe        # all seven (about 2.4 MB, all of it ends up in IntelXe.kext)
-firmware/fetch.sh --probe lnl    # only Lunar Lake's
+firmware/fetch.sh --probe lnl    # add Lunar Lake to the required images
 ```
 
-`build.py` prints for each image whether it is the pinned one. It builds in another release's image too: stage 3
+`build.py` prints for each image whether it is the pinned one. For optional images it also accepts other releases. Stage 3
 prints the version it loads, and `sysctl debug.xeprobe.info` lists every image built in.
 `kernel/IntelXe/tests/probe_css_test.cpp` checks the header of each pinned image when given the directory.

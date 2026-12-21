@@ -2,7 +2,7 @@
 // Context image register layouts (set_offsets tables) copied from Linux drivers/gpu/drm/xe/xe_lrc.c
 // (MIT, Copyright Intel Corporation; torvalds/master as of 2026-10-30): gen12/dg2 xcs, gen12/xehp/dg2/mtl/xe2 rcs,
 // xe2 bcs/xcs. Encoding as in set_offsets(): NOP(n) skips n dwords, LRI(count, flags) starts a register list,
-// REG/REG16 give offsets from the engine base. Used only by xe_probe.cpp.
+// REG/REG16 give offsets from the engine base. Shared by XeProbe and IntelXe.
 #pragma once
 #include <stdint.h>
 #define NOP(x) (0x80 | (x))

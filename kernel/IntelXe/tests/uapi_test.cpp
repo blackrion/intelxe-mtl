@@ -287,6 +287,7 @@ static void gemCreateArgs() {
 	// the integrated cases that matter to ANV on Lunar Lake: system-memory BOs, WB or WC
 	drm_xe_gem_create g = {};
 	g.size = 0x10000; g.placement = 1; g.cpu_caching = DRM_XE_GEM_CPU_CACHING_WB;
+	CHECK(xeGemCreateCheck(g, 1, 1270) == 0, "MTL: system WB");
 	CHECK(xeGemCreateCheck(g, 1, 2004) == 0, "LNL: system WB");
 	g.cpu_caching = DRM_XE_GEM_CPU_CACHING_WC;
 	CHECK(xeGemCreateCheck(g, 1, 2004) == 0, "LNL: system WC");
@@ -297,6 +298,7 @@ static void gemCreateArgs() {
 	g.flags = DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM; g.cpu_caching = DRM_XE_GEM_CPU_CACHING_WC;
 	CHECK(xeGemCreateCheck(g, 1, 2004) == EINVAL, "LNL: NEEDS_VISIBLE_VRAM without VRAM");
 	g.flags = 0; g.placement = 3;
+	CHECK(xeGemCreateCheck(g, 1, 1270) == EINVAL, "MTL: no VRAM");
 	CHECK(xeGemCreateCheck(g, 1, 2004) == EINVAL, "LNL: system + VRAM (Mesa's discrete placement)");
 	g.placement = 1; g.flags = DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION;
 	CHECK(xeGemCreateCheck(g, 1, 2004) == 0, "LNL: NO_COMPRESSION (graphics 20)");

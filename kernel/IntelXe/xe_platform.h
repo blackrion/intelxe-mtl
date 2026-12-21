@@ -192,3 +192,7 @@ static inline bool xePlatformPatPta(const XePlatformDesc *d) { return d->isDgfx;
 // waits at probe (xe_pcode.c xe_pcode_ready, xe_device.c assert_lmem_ready).
 static inline bool xePlatformWmbMmio(const XePlatformDesc *d) { return d->isDgfx; }
 static inline bool xePlatformLmemInitWait(const XePlatformDesc *d) { return d->isDgfx; }
+
+static inline bool xeTesterAllowed(const XePlatformDesc *d, uint16_t id, bool optIn, uint32_t probe) {
+	return d->testerBootArg && optIn && (d->platform != XE_METEORLAKE || (id == 0x7d55 && probe != id));
+}

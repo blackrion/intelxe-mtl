@@ -136,9 +136,9 @@ static uint32_t idAlloc(uint64_t *bits, uint32_t lo, uint32_t hi, uint32_t *next
 }
 static void idFree(uint64_t *bits, uint32_t id) { bits[id / 64] &= ~(1ull << (id % 64)); }
 
-// guc_ids per GuC: 0-15 stay for the bring-up steps' test contexts. Slots: an exec queue's 32 KB LRC window in the GGTT
-// (lrcPoolG) and its seqno qword (seqnoG) share one index. ASIDs: 1 is step 9's, kernel VMs use 0xffff0 and up.
-static constexpr uint32_t kMaxGucIds = 4096, kGucIdFirst = 16, kSlots = 4096, kAsidFirst = 2, kAsidEnd = 65536;
+// guc_ids per GuC: 0-15 stay for the bring-up steps' test contexts. Slots: an exec queue's LRC window in the GGTT
+// and its seqno qword (seqnoG) share one index. ASIDs: 1 is step 9's, kernel VMs use 0xffff0 and up.
+static constexpr uint32_t kMaxGucIds = 4096, kGucIdFirst = 16, kAsidFirst = 2, kAsidEnd = 65536;
 static uint64_t gGucIdBits[2][kMaxGucIds / 64], gSlotBits[kSlots / 64], gAsidBits[kAsidEnd / 64];
 static uint32_t gAsidNext = kAsidFirst;
 static volatile uint32_t gSlotGen[kSlots];
@@ -486,7 +486,7 @@ static uint32_t bindTlId() {   // never 0
 struct PtNode;
 struct XeQueue;
 struct XeVm {
-	uint64_t root;              // DPA of the level-4 table (CTX_PDP0)
+	uint64_t root;              // GPU address of the root table (CTX_PDP0)
 	PtNode *top;                // its shadow
 	uint32_t asid;              // global (gAsidBits), so two processes' VMs never share TLB tags
 	volatile SInt32 refs;       // the client's handle and each exec queue on it (xe_exec_queue holds its VM)
@@ -1307,7 +1307,10 @@ void IntelXe::slpcSet(uint32_t id, uint32_t value) {
 static XeSlpcBoost gBoost;
 static uint32_t gSlpcRpn, gSlpcRp0, gSlpcRpe;
 static thread_call_t gBoostCall;
-static XeSlpcBounds slpcBounds() { return {gSlpcRpn, gSlpcRp0, gSlpcMin, gSlpcMax}; }
+static XeSlpcBounds slpcBounds() {
+	const bool useRpn = !gSlpcMin && gXePlat && !xePlatformSlpcMinPrimary(gXePlat);
+	return {gSlpcRpn, gSlpcRp0, useRpn ? (int)gSlpcRpn : gSlpcMin, gSlpcMax};
+}
 
 // What readers see of the above (xeSlpcBoostRead, xeSlpcRangeRead, the stats): a copy every change publishes under
 // gSlpcSnapLock, a leaf. The changes all run under gDevLock (slpcParams, the lease's write and timer, the sleep, the
@@ -2013,14 +2016,7 @@ void IntelXe::pcStart() {
 // ─── bring-up: engine state, GuC with the copy class, CT, VRAM and the shared pages (gDevLock) ──────────────────
 int IntelXe::bringUp() {
 	if (up) return 0;
-	// lnl: everything below places objects in VRAM through BAR2 (BOs, page tables, LRCs, the UM queues, the display's
-	// buffers). BAR2 is VRAM only on a discrete part; on an integrated one from 12.70 it is the LMEMBAR (GSM, then the
-	// stolen DSM), and the integrated memory path does not exist yet (docs/design/DESIGN-lunar-lake.md). start refuses
-	// every integrated entry; this keeps anything that gets past start from treating stolen memory as VRAM.
-	if (!xePlatformBar2IsVram(gXePlat)) {
-		say("bring-up refused: %s has no VRAM and the integrated memory path is not implemented\n", gXePlat->name);
-		return ENODEV;
-	}
+	const bool discrete = xePlatformBar2IsVram(gXePlat);
 	say("bring-up\n");
 	int err = firstBatchSetupOnly();
 	if (err) return err;
@@ -2028,19 +2024,21 @@ int IntelXe::bringUp() {
 		char b[256];
 		if (xeGgttWaString(b, sizeof b) > 0) say("%s", b);
 	}
-	if (!bar2) bar2 = pci->mapDeviceMemoryWithRegister(0x18, kIOMapWriteCombineCache);
-	if (!bar2) return ENXIO;
+	if (discrete && !bar2) bar2 = pci->mapDeviceMemoryWithRegister(0x18, kIOMapWriteCombineCache);
+	if (discrete && !bar2) return ENXIO;
 	if (!forcewake(true)) return ETIMEDOUT;
-	gWmtpFused = rd(kXeFuse4) & kXeCfegWmtpDisable;   // catpatch (xe_gt.c has_wmtp_disabled)
-	vramEnd = vramUsableEnd();
-	// rb7j: the GuC's UM queues at the top stay out of the BO allocator (set here too, in case no full GuC load came
-	// first; the GuC loads that follow use the same range)
-	if (gUsm && !gUmDpa) gUmDpa = umDpaFor(vramEnd);
-	if (gUsm && gUmDpa && gUmDpa < vramEnd) vramEnd = gUmDpa;
-	vramVisible = bar2->getLength() < vramEnd ? bar2->getLength() & ~0xffffull : vramEnd;
-	say("BAR2 window %llu MB, VRAM for BOs %llu MB\n", vramVisible >> 20, vramEnd >> 20);
-	wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS
-	wr(0xb194 + 3 * 8, 0xf);             //                 XEHPC_L3CLOS_MASK(3)
+	if (discrete) {
+		gWmtpFused = rd(kXeFuse4) & kXeCfegWmtpDisable;   // catpatch (xe_gt.c has_wmtp_disabled)
+		vramEnd = vramUsableEnd();
+		// rb7j: the GuC's UM queues at the top stay out of the BO allocator (set here too, in case no full GuC load came
+		// first; the GuC loads that follow use the same range)
+		if (gUsm && !gUmDpa) gUmDpa = umDpaFor(vramEnd);
+		if (gUsm && gUmDpa && gUmDpa < vramEnd) vramEnd = gUmDpa;
+		vramVisible = bar2->getLength() < vramEnd ? bar2->getLength() & ~0xffffull : vramEnd;
+		say("BAR2 window %llu MB, VRAM for BOs %llu MB\n", vramVisible >> 20, vramEnd >> 20);
+		wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS
+		wr(0xb194 + 3 * 8, 0xf);             //                 XEHPC_L3CLOS_MASK(3)
+	}
 	gGeomDss = rd(XELP_GT_GEOMETRY_DSS_ENABLE);
 	gCompDss = rd(XEHP_GT_COMPUTE_DSS_ENABLE);
 	gEuMask = rd(XELP_EU_ENABLE);
@@ -2050,7 +2048,7 @@ int IntelXe::bringUp() {
 		if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
 	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP and
 	// VS_HIT_MAX_VALUE 25:20 = 0x3f (Wa_14021490052, lrc tuning)
-	gFfMode = (rd(0x6210) & ~(0x3fu << 20)) | 1u << 16 | 1u << 15 | 0x3fu << 20;
+	if (discrete) gFfMode = (rd(0x6210) & ~(0x3fu << 20)) | 1u << 16 | 1u << 15 | 0x3fu << 20;
 	uint32_t c0 = rd(0xd00);             // RPM_CONFIG0 (xe_gt_clock_init)
 	static const uint32_t freq[] = {24000000, 19200000, 38400000, 25000000};
 	gRefClock = ((c0 >> 3) & 7) < 4 ? freq[(c0 >> 3) & 7] >> (3 - ((c0 >> 1) & 3)) : 0;
@@ -2062,7 +2060,7 @@ int IntelXe::bringUp() {
 	sysctlbyname("hw.memsize", &gSysTotal, &sz, nullptr, 0);
 
 	IOLockLock(gResLock);
-	const bool vramOk = buddyInit(&gVis, vramUserStart, vramVisible) && buddyInit(&gHi, vramVisible, vramEnd);
+	const bool vramOk = !discrete || (buddyInit(&gVis, vramUserStart, vramVisible) && buddyInit(&gHi, vramVisible, vramEnd));
 	IOLockUnlock(gResLock);
 	if (!vramOk) return ENOMEM;
 	if (scratchInit()) return ENOMEM;
@@ -2072,11 +2070,15 @@ int IntelXe::bringUp() {
 		gSysTotal >> 20);
 	if (gIrqWanted && !irqOn) irqInit();
 	if (irqOn) irqGtEnable();   // also when IntelXeFB's display handler set the MSI up first
-	recordGolden();
-	vramClearInit();
+	err = recordGolden();
+	if (!discrete) {
+		// Require completion stores on every enabled class both before and after GT reset.
+		if (err || (err = gtReset(true)) || (err = recordGolden())) return err;
+	}
+	if (discrete) vramClearInit();
 	// xe_device_probe brings both GTs up: the media GT's GuC, HuC and SLPC now, so its VCS engines are listed from the
 	// first query (debug.intelxe.video=0 or -intelxe_novideo: not; a failure is retried by mediaUp, at most every 10 s).
-	if (gVideoWanted) {
+	if (discrete && gVideoWanted) {
 		const int merr = mediaGucLoad();
 		say("media GT at bring-up: %s (%d)\n", merr ? "FAILED" : "up", merr);
 	}
@@ -2385,7 +2387,7 @@ int xeGpgpuPreemptSet(int v) {
 }
 static uint32_t tlbInvalidateRange(uint32_t asid, uint64_t start, uint64_t end, bool lite = false) {
 	uint32_t lg = 0;
-	if (!gRangeInval || !xeTlbInvalRange(start, end, &start, &lg)) return tlbInvalidateIssue(lite);   // xe_tlbinval.h
+	if (!gXePlat->hasAsid || !gRangeInval || !xeTlbInvalRange(start, end, &start, &lg)) return tlbInvalidateIssue(lite);   // xe_tlbinval.h
 	gTlbIssueNs = nowNs();
 	IOLockLock(gTlbLock);
 	const uint32_t seq = ++gTlbSeq;
@@ -2843,15 +2845,21 @@ static void deferReap() {
 	}
 }
 
-// ─── page tables (xe_pt.c): root at level 4, 9 bits per level ────────────────────────────────────────────────────
-// Every table page has a shadow in CPU memory (PtNode): lookups and splits read the shadow, the GPU copy in VRAM is
-// only written (through BAR2), read back only by the CAT-fault dump (rb8c). Table pages are 4 KB pieces of 64 KB buddy
+// ─── page tables (xe_pt.c): platform root level, 9 bits per level ────────────────────────────────────────────────────
+// Every table page has a shadow in CPU memory (PtNode): lookups and splits read the shadow, the GPU copy uses retained
+// system DMA pages on UMA. On BMG, table pages are 4 KB pieces of 64 KB buddy
 // blocks in the BAR window (ptPageAlloc), allocated as needed; a table whose entries are all empty again goes back after
 // the TLB invalidation of the bind that emptied it and (rb8c) the jobs its VM had in flight then (xe_pt's page tables
 // are BOs on the VM's dma-resv, released by TTM once every fence there has signaled).
 // Leaves: 1 GB at level 2 and 2 MB at level 1 where the VA and the physical run allow (XE_PDPE_PS_1G, XE_PDE_PS_2M),
 // 4 KB at level 0 with the XE_PTE_PS64 hint on 64 KB-aligned 64 KB-contiguous runs (xe_pt_is_pte_ps64K).
+struct PtSystem {
+	IOBufferMemoryDescriptor *mem;
+	DmaMap dma;
+	uint64_t *cpu;
+};
 struct PtNode {
+	PtSystem *sys;
 	uint64_t dpa;
 	uint64_t e[512];            // shadow of the entries
 	PtNode **child;             // levels 1-4: the tables below (allocated with the first one)
@@ -2864,7 +2872,31 @@ struct PtSlab { uint64_t dpa; VBlock *blk; uint16_t mask; PtSlab *next; };   // 
 static PtSlab *gPtSlabs;
 static uint32_t gPtPages;
 
-static bool ptPageAlloc(uint64_t *dpa) {
+static void ptSystemFree(PtSystem *sys) {
+	sys->dma.unmap();
+	OSSafeReleaseNULL(sys->mem);
+	IOFree(sys, sizeof(*sys));
+}
+
+static bool ptPageAlloc(uint64_t *dpa, PtSystem *&sys) {
+	sys = nullptr;
+	if (xeMemKernelRegion(gXePlat, XE_KOBJ_PAGETABLE) == XE_MEM_SYSTEM) {
+		auto *p = static_cast<PtSystem *>(IOMallocZero(sizeof(PtSystem)));
+		if (!p) return false;
+		p->mem = gDev->allocSys(4096, false);
+		uint64_t run = 0;
+		if (!p->mem || !p->dma.map(p->mem) || !p->dma.lookup(0, dpa, &run) || run < 4096 ||
+			!*dpa || (*dpa & 4095) || *dpa >= xePlatformDmaLimit(gXePlat)) {
+			ptSystemFree(p);
+			return false;
+		}
+		p->cpu = static_cast<uint64_t *>(p->mem->getBytesNoCopy());
+		sys = p;
+		IOLockLock(gResLock);
+		gPtPages++;
+		IOLockUnlock(gResLock);
+		return true;
+	}
 	IOLockLock(gResLock);
 	PtSlab *sl = gPtSlabs;
 	while (sl && sl->mask == 0xffff) sl = sl->next;
@@ -2892,7 +2924,14 @@ static bool ptPageAlloc(uint64_t *dpa) {
 	return true;
 }
 
-static void ptPageFree(uint64_t dpa) {
+static void ptPageFree(uint64_t dpa, PtSystem *sys) {
+	if (sys) {
+		ptSystemFree(sys);
+		IOLockLock(gResLock);
+		gPtPages--;
+		IOLockUnlock(gResLock);
+		return;
+	}
 	IOLockLock(gResLock);
 	for (PtSlab **pp = &gPtSlabs; *pp; pp = &(*pp)->next) {
 		PtSlab *sl = *pp;
@@ -2911,18 +2950,8 @@ static void ptPageFree(uint64_t dpa) {
 	IOLockUnlock(gResLock);
 }
 
-static uint64_t pdeOf(uint64_t dpa) { return dpa | 1 | 2 | 1ull << 3 | 1ull << 4; }   // PAT 3: VRAM page tables
-
-// pte_encode_pat_index: PAT0 bit 3, PAT1 bit 4, PAT2 bit 7 on a 4 KB PTE / bit 12 on a huge leaf, PAT3 62, PAT4 61
-static uint64_t patBits(uint16_t pat, int level = 0) {
-	uint64_t b = 0;
-	if (pat & 1) b |= 1ull << 3;
-	if (pat & 2) b |= 1ull << 4;
-	if (pat & 4) b |= level ? 1ull << 12 : 1ull << 7;
-	if (pat & 8) b |= 1ull << 62;
-	if (pat & 16) b |= 1ull << 61;
-	return b;
-}
+static uint64_t pdeOf(uint64_t dpa) { return xePde(gXePlat, dpa); }
+static volatile uint64_t *ptCpu(const PtNode *n) { return n->sys ? n->sys->cpu : vram64(n->dpa); }
 
 // Scratch (xe_vm_create_scratch, __xe_pt_empty_pte): an empty entry at levels 0-2 is a NULL PTE (reads 0, writes
 // dropped; 2 MB / 1 GB huge at levels 1 / 2, DM and PAT WB as pte_encode_addr builds it), at levels 3 and 4 a PDE to a
@@ -2931,9 +2960,10 @@ static uint64_t patBits(uint16_t pat, int level = 0) {
 // with no scratch). Mesa ANV asks for scratch by default (driconf anv_enable_scratch_page, default true), so the
 // Metal plugin's and the codecs' VMs keep it.
 static uint64_t gScratchL2, gScratchL3;
+static PtSystem *gScratchSys[2];
 
 // A NULL leaf (XE_PTE_NULL, as DRM_XE_VM_BIND_FLAG_NULL binds write): huge (PS) at levels 1 and 2.
-static uint64_t nullLeaf(int level) { return 1ull << 9 | 1ull << 11 | 1ull << 4 | 2 | 1 | (level ? 1ull << 7 : 0); }
+static uint64_t nullLeaf(int level) { return xeNullLeaf(gXePlat, level); }
 
 static uint64_t emptyEntry(int level, bool scratch) {
 	if (!scratch) return 0;
@@ -2943,37 +2973,28 @@ static uint64_t emptyEntry(int level, bool scratch) {
 }
 
 static int scratchInit() {
-	for (int lvl = 2; lvl <= 3; lvl++) {
+	for (int lvl = 2; lvl < gXePlat->vmMaxLevel; lvl++) {
 		uint64_t &t = lvl == 2 ? gScratchL2 : gScratchL3;
-		if (!ptPageAlloc(&t)) return ENOMEM;
+		PtSystem *&sys = gScratchSys[lvl - 2];
+		if (sys) continue;
+		if (!ptPageAlloc(&t, sys)) return ENOMEM;
 		const uint64_t v = emptyEntry(lvl, true);
-		volatile uint64_t *p = vram64(t);
+		volatile uint64_t *p = sys ? sys->cpu : vram64(t);
 		for (int i = 0; i < 512; i++) p[i] = v;
+		if (sys) flushRange(sys->cpu, 4096);
 	}
 	return 0;
 }
 
 static bool isLeaf(uint64_t v, int level) { return (v & 1) && (!level || (v & 1ull << 7)); }
 
-// The entry `i` of a table that replaces huge leaf v at `level` (xe_pt's split of a huge entry): same flags, the
-// address advanced by the child's span; NULL leaves stay NULL; PS stays above level 0, where PAT2 moves to bit 7.
-static uint64_t leafChild(uint64_t v, int level, uint32_t i) {
-	const uint64_t addrMask = ((1ull << 52) - 1) & ~((1ull << (12 + 9 * level)) - 1);
-	uint64_t flags = v & ~addrMask;
-	if (level == 1) {
-		flags &= ~(1ull << 7);
-		if (flags & 1ull << 12) flags = (flags & ~(1ull << 12)) | 1ull << 7;
-	}
-	if (v & 1ull << 9) return flags;
-	return ((v & addrMask) + (uint64_t)i * (1ull << (12 + 9 * (level - 1)))) | flags;
-}
-
 static void ptSet(PtNode *n, uint32_t idx, uint64_t v) {
 	const uint64_t empty = emptyEntry(n->level, n->scratch), old = n->e[idx];
 	if (old == empty && v != empty) n->used++;
 	else if (old != empty && v == empty) n->used--;
 	n->e[idx] = v;
-	vram64(n->dpa)[idx] = v;
+	ptCpu(n)[idx] = v;
+	if (n->sys) flushRange(n->sys->cpu + idx, 8);
 }
 
 // A table at `level` whose entries stand for parent entry `from` (a huge leaf to split, or empty).
@@ -2988,19 +3009,20 @@ static PtNode *ptNodeNew(int level, uint64_t from, bool scratch) {
 		IOFree(n, sizeof(*n));
 		return nullptr;
 	}
-	if (!ptPageAlloc(&n->dpa)) {
+	if (!ptPageAlloc(&n->dpa, n->sys)) {
 		if (n->child) IOFree(n->child, 512 * sizeof(PtNode *));
 		IOFree(n, sizeof(*n));
 		return nullptr;
 	}
-	const bool split = level < 4 && isLeaf(from, level + 1) && from != emptyEntry(level + 1, scratch);
+	const bool split = level < gXePlat->vmMaxLevel && isLeaf(from, level + 1) && from != emptyEntry(level + 1, scratch);
 	const uint64_t empty = emptyEntry(level, scratch);
-	volatile uint64_t *gpu = vram64(n->dpa);
+	volatile uint64_t *gpu = ptCpu(n);
 	for (uint32_t i = 0; i < 512; i++) {
-		n->e[i] = split ? leafChild(from, level + 1, i) : empty;
+		n->e[i] = split ? xeLeafChild(from, level + 1, i) : empty;
 		if (n->e[i] != empty) n->used++;
 		gpu[i] = n->e[i];
 	}
+	if (n->sys) flushRange(n->sys->cpu, 4096);
 	// rb8c: every entry out of the write-combining buffers before the caller writes the entry that links the table: WC
 	// stores to different lines may become visible in any order, and a walk by a running batch that met the new parent
 	// entry first would read the page's previous contents (an older table, or a BO's data: a CAT error). xe writes a new
@@ -3016,7 +3038,7 @@ static void ptTreeFree(PtNode *n) {
 			if (n->child[i]) ptTreeFree(n->child[i]);
 		IOFree(n->child, 512 * sizeof(PtNode *));
 	}
-	ptPageFree(n->dpa);
+	ptPageFree(n->dpa, n->sys);
 	IOFree(n, sizeof(*n));
 }
 
@@ -3109,11 +3131,7 @@ struct MapReq {
 		return true;
 	}
 	uint64_t leaf(uint64_t pa, int level) const {
-		uint64_t v = pa | 1 | patBits(pat, level) | 1ull << 10;   // AE (XE_USM_PPGTT_PTE_AE: device atomics)
-		if (!(flags & DRM_XE_VM_BIND_FLAG_READONLY)) v |= 2;
-		if (bo->vram) v |= 1ull << 11;   // DM
-		if (level) v |= 1ull << 7;       // PS
-		return v;
+		return xeLeaf(gXePlat, pa, level, pat, flags & DRM_XE_VM_BIND_FLAG_READONLY, bo->vram);
 	}
 };
 
@@ -3123,7 +3141,7 @@ static int ptRange(MapReq &r, PtNode *n, uint64_t va, uint64_t end) {
 	// a NULL bind is an unmap where the empty entry is a NULL leaf (scratch); without scratch it writes NULL leaves
 	const bool nullMap = !r.bo && r.null && !n->scratch;
 	while (va < end) {
-		const uint32_t i = (uint32_t)((va >> (12 + 9 * lvl)) & 511);
+		const uint32_t i = xePtIndex(va, (unsigned)lvl);
 		const uint64_t base = va & ~(span - 1), eEnd = end < base + span ? end : base + span;
 		const bool full = va == base && eEnd == base + span;
 		PtNode *c = n->child ? n->child[i] : nullptr;
@@ -3258,7 +3276,7 @@ static XeVm *vmCreate(uint32_t asid, bool scratch = true) {
 	vm->bindTl.last = {{0, ~0u, 0, 0}, {0, ~0u, 0, 0}};
 	vm->bindTl.id = bindTlId();
 	vm->scratch = scratch;
-	if (!(vm->top = ptNodeNew(4, 0, scratch))) {
+	if (!(vm->top = ptNodeNew(gXePlat->vmMaxLevel, 0, scratch))) {
 		vmFreeNow(vm);
 		return nullptr;
 	}
@@ -3298,7 +3316,7 @@ static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr
 // The level-0 table that maps va, or nullptr (empty, or a huge leaf above).
 static PtNode *ptLeafTable(XeVm *vm, uint64_t va) {
 	PtNode *n = vm->top;
-	while (n && n->level > 0) n = n->child ? n->child[(va >> (12 + 9 * n->level)) & 511] : nullptr;
+	while (n && n->level > 0) n = n->child ? n->child[xePtIndex(va, n->level)] : nullptr;
 	return n;
 }
 
@@ -3615,8 +3633,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	q->gucId = idAlloc(gGucIdBits[g], kGucIdFirst, kMaxGucIds, nullptr);
 	if (q->slot != ~0u) q->gen = ++gSlotGen[q->slot];
 	IOLockUnlock(gResLock);
-	static_assert(ringSize + 0x4000 <= 0x8000, "an LRC fits its 32 KB GGTT window");
-	if (q->slot == ~0u || q->gucId == ~0u || ringSize + eng->lrcSize > 0x8000 || !lrcAlloc(q, ringSize + eng->lrcSize)) {
+	if (q->slot == ~0u || q->gucId == ~0u || ringSize + eng->lrcSize > lrcLayout().stride() || !lrcAlloc(q, ringSize + eng->lrcSize)) {
 		IOLockLock(gResLock);
 		if (q->slot != ~0u) idFree(gSlotBits, q->slot);
 		if (q->gucId != ~0u) idFree(gGucIdBits[g], q->gucId);
@@ -3624,7 +3641,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		IOFree(q, sizeof(*q));
 		return ENOMEM;
 	}
-	q->lrcGgtt = lrcPoolG + q->slot * 0x8000;
+	q->lrcGgtt = lrcLayout().pool + q->slot * lrcLayout().stride();
 	seqnoSet(q->slot, 0);
 	slotClearEngine(q->slot);   // rb7o: no engine yet (not the slot's previous queue's)
 
@@ -3653,18 +3670,15 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		xeLrcFromDefault(regs);
 		gStats.lrcFromDefault++;
 	} else {
-		lrcSetOffsets(regs, eng->drmClass == 0 ? xe2_rcs_offsets : eng->drmClass == 1 ? xe2_bcs_offsets : xe2_xcs_offsets,
-			eng->base);
+		lrcSetOffsets(regs, xeLrcOffsets(gXePlat->graphicsVerx100, eng->drmClass), eng->base);
 		regs[CTX_CONTEXT_CONTROL] = kXeCtxCtrlEmpty;
 	}
 	regs[CTX_RING_START] = q->lrcGgtt;
 	regs[CTX_RING_CTL] = (ringSize - 0x1000) | 1;
-	regs[CTX_PDP0_UDW] = (uint32_t)(pdeOf(vm->root) >> 32);
-	regs[CTX_PDP0_LDW] = (uint32_t)pdeOf(vm->root);
-	regs[CTX_ASID] = vm->asid;
+	xeLrcRoot(regs, pdeOf(vm->root), gXePlat->hasAsid, vm->asid);
 	uint32_t n = 0;
 	ring[n++] = MI_ARB_ON_OFF | MI_ARB_ENABLE;
-	if (eng->drmClass == 0) {
+	if (gXePlat->graphicsVerx100 >= 2000 && eng->drmClass == 0) {
 		// xe_wa.c lrc_was / xe_tuning.c lrc_tunings for graphics 20.01 render: context registers, set once in the
 		// ring (Linux records them into the default LRC with emit_wa_job).
 		const uint32_t lri[][2] = {
@@ -4169,7 +4183,7 @@ static uint64_t gDsWmbN;   // mailbox writes that ran it
 static void dsMboxSet(const XeQueue *q, uint32_t v) {
 	if (gDsWmb) {
 		gDev->deviceWmb();
-		if (gDsWmb >= 2) (void)gDev->mmio(0x1901f8);   // VF_CAP_REG, the register deviceWmb writes
+		if (gDsWmb >= 2 && xePlatformWmbMmio(gXePlat)) (void)gDev->mmio(0x1901f8);   // VF_CAP_REG, the register deviceWmb writes
 		gDsWmbN++;
 	}
 	volatile uint32_t *m = dsCpu(dsMboxG(q));
@@ -4874,8 +4888,8 @@ static void ptWalkDump(const XeVm *vm, uint64_t va, const char *what) {
 	int k = snprintf(b, sizeof(b), "  walk %s 0x%llx:", what, va);
 	const PtNode *n = vm->top;
 	while (n && k > 0 && (size_t)k < sizeof(b)) {
-		const uint32_t lvl = n->level, i = (uint32_t)((va >> (12 + 9 * lvl)) & 511);
-		const uint64_t sh = n->e[i], gpu = vram64(n->dpa)[i];
+		const uint32_t lvl = n->level, i = xePtIndex(va, (unsigned)lvl);
+		const uint64_t sh = n->e[i], gpu = ptCpu(n)[i];
 		const PtNode *c = n->child ? n->child[i] : nullptr;
 		k += snprintf(b + k, sizeof(b) - (size_t)k, " L%u[%u]", lvl, i);
 		if (sh != gpu) g2hLog("  walk %s: L%u[%u] of table 0x%llx: shadow 0x%llx, VRAM 0x%llx DIFFER\n", what, lvl, i, n->dpa, sh, gpu);
@@ -4899,7 +4913,7 @@ static void ptWalkDump(const XeVm *vm, uint64_t va, const char *what) {
 static void ptVerifyNode(const PtNode *n, uint64_t base, uint32_t *pages, uint32_t *diffs) {
 	if (*pages >= 256) return;
 	(*pages)++;
-	volatile uint64_t *gpu = vram64(n->dpa);
+	volatile uint64_t *gpu = ptCpu(n);
 	const uint64_t span = xePtSpan(n->level);
 	for (uint32_t i = 0; i < 512; i++) {
 		const uint64_t sh = n->e[i], g = gpu[i];
@@ -5287,7 +5301,7 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		lrcReadPrep(q, regs, 0x200);
 		const uint64_t pdp = (uint64_t)regs[CTX_PDP0_UDW] << 32 | regs[CTX_PDP0_LDW];
 		g2hLog("  ctx pdp0 0x%llx (vm root 0x%llx: %s), asid %u (vm %u)\n", pdp, pdeOf(fq->vm->root),
-			pdp == pdeOf(fq->vm->root) ? "same" : "DIFFERENT", regs[CTX_ASID], fq->vm->asid);
+			pdp == pdeOf(fq->vm->root) ? "same" : "DIFFERENT", gXePlat->hasAsid ? regs[CTX_ASID] : 0, fq->vm->asid);
 	}
 	// catpatch: the GPGPU preemption level the faulting context and the other render contexts were saved with
 	// (xe_preempt.h; debug.intelxe.gpgpu_preempt), the faulting one first, at most 8 others
@@ -7433,14 +7447,17 @@ static int recordGolden() {
 		uint32_t nSvg = 0;
 		if (!((uint32_t)gWaSkip & kXeWaSkipSvgState) && xeWa14019789679({gXePlat->graphicsVerx100, 0, false}, e.drmClass))
 			nSvg = xeSvgStateEmit(svg, xeSvgStateDwords(), gXePlat->graphicsVerx100);
-		if ((err = queueCreate(vm, e.drmClass, e.logical, &a)) || (err = queueSubmitKernel(a, 0, &fa, nSvg ? svg : nullptr, nSvg)))
+		if ((err = queueCreate(vm, e.drmClass, e.logical, &a))) break;
+		if ((err = queueSubmitKernel(a, 0, &fa, nSvg ? svg : nullptr, nSvg))) {
+			queueTeardown(a);
 			break;
+		}
 		err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fa); });
 		if (!err && !(err = queueCreate(vm, e.drmClass, e.logical, &b)) && !(err = queueSubmitKernel(b, 0, &fb)))
 			err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fb); });
 		if (!err) {
 			uint8_t *src = a->lrcCpu + ringSize;
-			uint8_t *dst = gDev->miscBytes() + (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? goldenCcsOff : goldenOff);
+			uint8_t *dst = gDev->miscBytes() + (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? lrcLayout().goldenCompute() : goldenOff);
 			if (a->lrcBlk) gDev->l2Flush();   // the context save went through the GPU's L2
 			lrcReadPrep(a, src, e.lrcSize);
 			memcpy(dst, src, e.lrcSize);
@@ -8233,14 +8250,14 @@ static int vmBindRange(XeVm *vm, XeBo *bo, uint64_t off, uint64_t addr, uint64_t
 // pointers: 1, cached-coherent), the same index for an unbind as for its bind.
 static constexpr uint32_t kPatComp = 0x0220de00u;                 // XE2_COMP_EN: 9-12, 14, 15, 21, 25
 static constexpr uint32_t kPatReserved = 0x000f0000u;             // 16-19: coh_mode 0
-static constexpr uint32_t kPatCoherent = 0x0cc000b6u;             // coh_mode 1-way or 2-way: 1, 2, 4, 5, 7, 22, 23, 26, 27
+static uint32_t patCoherent() { return gXePlat->graphicsVerx100 < 2000 ? 0x18 : 0x0cc000b6u; }             // coh_mode 1-way or 2-way: 1, 2, 4, 5, 7, 22, 23, 26, 27
 // n_entries: gXePlat->patEntries. The three masks are xe2_pat_table's (graphics 20).
 static int patCheck(const drm_xe_vm_bind_op &op) {
 	const uint32_t bit = op.pat_index < 32 ? 1u << op.pat_index : 0;
 	if (op.pat_index >= gXePlat->patEntries || (bit & kPatReserved)) return EINVAL;
 	const bool comp = bit & kPatComp;
 	if ((op.flags & DRM_XE_VM_BIND_FLAG_DECOMPRESS) && comp) return EINVAL;
-	if (op.op == DRM_XE_VM_BIND_OP_MAP_USERPTR && (!(bit & kPatCoherent) || comp)) return EINVAL;   // XE_COH_NONE, comp_en
+	if (op.op == DRM_XE_VM_BIND_OP_MAP_USERPTR && (!(bit & patCoherent()) || comp)) return EINVAL;   // XE_COH_NONE, comp_en
 	return 0;
 }
 
@@ -8340,7 +8357,7 @@ static int vmBindOp(XeClientState *c, XeVm *vm, const drm_xe_vm_bind_op &op, Bin
 				if (!bo || op.range > bo->size || op.obj_offset > bo->size - op.range) return EINVAL;
 				if (bo->noComp && comp) return EINVAL;   // xe_vm_bind_ioctl_validate_bo
 				// xe_vm_bind_ioctl_validate_bo: a BO the CPU caches (WB) needs a coherent PAT index (XE_COH_NONE refused)
-				if (bo->caching == DRM_XE_GEM_CPU_CACHING_WB && !((kPatCoherent >> op.pat_index) & 1)) return EINVAL;
+				if (bo->caching == DRM_XE_GEM_CPU_CACHING_WB && !((patCoherent() >> op.pat_index) & 1)) return EINVAL;
 				// rb7r: xe_vma_create: a new mapping (WILLNEED) of a DONTNEED BO EBUSY, of a purged one EINVAL
 				if (bo->purgeTrack && bo->purgeState != kMadvWillneed) {
 					if (bo->purgeState == kMadvDontneed) gPurgeSt.bindBusy++;
@@ -9261,7 +9278,7 @@ IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, 
 		return m;
 	}
 	if (bo && !bo->vram && bo->sys) {
-		*wc = false;
+		*wc = xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC);
 		bo->sys->retain();
 		m = bo->sys;
 	}
@@ -9431,6 +9448,7 @@ static IOLock *gSVLock, *gSVCopyLock;
 static uint64_t gSVBytes, gSVCookie;
 static uint32_t gSVGen;
 static void pmAdd(XeBo *bo) {
+	if (!gXePlat->isDgfx) return;
 	if (!bo || !bo->vram || bo->pmGen == gPmGen) return;
 	if (gPmN == gPmCap) {
 		const uint32_t nc = gPmCap ? gPmCap * 2 : 256;
@@ -9451,6 +9469,7 @@ static void pmAdd(XeBo *bo) {
 // MEM_COPY of each saved BO between its VRAM (identity map) and its backup (kSysVa + its offset in the window), toSys:
 // VRAM -> backup. The backups are mapped for the duration (the next job of the migrate queue invalidates its TLB).
 static int pmCopyAll(bool toSys) {
+	if (!gXePlat->isDgfx) return 0;
 	if (!gMigQ || !gMigVm) return ENXIO;
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
@@ -9564,7 +9583,8 @@ static int pmCopyAll(bool toSys) {
 }
 
 static void ptRewrite(const PtNode *n) {
-	volatile uint64_t *gpu = vram64(n->dpa);
+	if (n->sys) return;   // retained across sleep
+	volatile uint64_t *gpu = ptCpu(n);
 	for (uint32_t i = 0; i < 512; i++) gpu[i] = n->e[i];
 	if (n->child)
 		for (uint32_t i = 0; i < 512; i++)
@@ -9743,7 +9763,7 @@ int xeResume() {
 	}
 	lrcResumeRestore();   // before any queue is registered again (and before the migrate queue copies VRAM back)
 	// page tables from their shadows: the scratch tables, the migrate VM, every client VM
-	for (int lvl = 2; lvl <= 3; lvl++) {
+	for (int lvl = 2; gXePlat->isDgfx && lvl < gXePlat->vmMaxLevel; lvl++) {
 		volatile uint64_t *p = vram64(lvl == 2 ? gScratchL2 : gScratchL3);
 		for (int i = 0; i < 512; i++) p[i] = emptyEntry(lvl, true);
 	}
@@ -11610,12 +11630,15 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					IOFree(bo, sizeof(*bo));
 					return ENOMEM;
 				}
+				// Drain allocSys's WB zeroes before exposing the pages to noncoherent access.
+				const bool wc = xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC);
+				if (wc) flushRange(bo->sys->getBytesNoCopy(), bo->size);
 				OSAddAtomic64((SInt64)g->size, const_cast<SInt64 *>(&gSysUsed));
 				if (!bo->dma.map(bo->sys)) {   // xe_tt_map_sg
 					boPut(bo);
 					return ENOMEM;
 				}
-				flushRange(bo->sys->getBytesNoCopy(), g->size);
+				if (!wc) flushRange(bo->sys->getBytesNoCopy(), g->size);
 				bo->sysRefs = (uint32_t)bo->sys->getRetainCount();   // rb7r: no CPU mapping yet (purgeBlocked)
 			} else if (!gClearOk || vramClear(bo)) {   // fresh VRAM reads as zeros, like a new TTM BO
 				if (!boVisible(bo)) {   // the CPU cannot reach it, and the copy engine failed

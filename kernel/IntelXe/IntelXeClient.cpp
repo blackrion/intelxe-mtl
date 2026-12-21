@@ -193,6 +193,7 @@ static uint64_t xeL2Us(uint64_t from, uint64_t to) {
 	return ns / 1000;
 }
 bool IntelXe::l2Flush() {
+	if (gXePlat->graphicsVerx100 != 2001) return true;
 	const bool gtOnly = gL2FlushFw == 1;
 	const uint64_t t0 = mach_absolute_time();
 	if (!(gtOnly ? forcewakeGt(true) : forcewake(true))) {
@@ -411,6 +412,7 @@ IOReturn IntelXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
 		return xeDispGgttFree((uint32_t)(uintptr_t)p1) ? kIOReturnNotFound : kIOReturnSuccess;
 	if (fn && fn->isEqualTo("intelxeL2Flush")) {   // forcewake is counted, so this needs no device lock
 		if (!up) return kIOReturnNotReady;
+		if (gXePlat->graphicsVerx100 != 2001) return kIOReturnUnsupported;
 		return l2Flush() ? kIOReturnSuccess : kIOReturnTimeout;
 	}
 	if (fn && fn->isEqualTo("intelxeDispBoost")) {   // dispboost: counted and handed to a thread call, never blocks

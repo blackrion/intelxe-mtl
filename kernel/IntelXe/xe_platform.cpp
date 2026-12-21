@@ -138,8 +138,8 @@ constexpr XePlatformDesc mtl(uint16_t gfx) {   // mtl_desc (MTL and ARL)
 	d.gscMajor = 102;
 	d.gscMinor = 1;
 	d.dmcFw = "i915/mtl_dmc.bin";   // display 14.00
-	d.missing = "Xe_LPG integrated (12.70): integrated memory path (no VRAM/BAR2), xelpg PAT (5) / MTL MOCS (uc 9), "
-		"MTL LRC images and workarounds, GSC proxy for HuC, i915 GuC 70.53";
+	d.testerBootArg = gfx ? "intelxe_allow_mtl" : nullptr;
+	d.missing = "Experimental GT0 only (-intelxe_allow_mtl for 7d55 only), display and GSC/HuC pending";
 	return mediaXelpmp(graphicsXelpg(d));
 }
 constexpr XePlatformDesc lnl() {   // lnl_desc

@@ -2,7 +2,7 @@
 // platform_test: offline check of the platform descriptor table (xe_platform.cpp), no GPU needed.
 //   1. every id of xe_probe_ids.inc finds exactly one entry, the one that lists it; unknown ids find none
 //   2. only the BMG-G21 entry is supported (and IntelXe's IOPCIMatch ids, e20b/e20c/e211/e212, are in it); every other
-//      entry carries the reason it is refused; only BMG-G31 has a tester boot-arg (build.py G31_TESTER_MATCH)
+//      entry carries the reason it is refused; BMG-G31 and MTL have a tester boot-arg (build.py G31_TESTER_MATCH)
 //   3. the BMG-G21 values equal the constants the code used before the descriptor (2026-11-10, b17eac9)
 //   4. XeProbe's former family table (copied below as it was) gives the same family and values per id and per name
 //   5. the BMG ids equal Linux pciids.h INTEL_BMG_G21_IDS / INTEL_BMG_IDS, by subplatform
@@ -16,7 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "xe_platform.h"
-#include "xe_memregion.h"
+#include "xe_m1a.h"
 #include "xe_probe_ids.inc"
 
 static int fails, checks;
@@ -114,10 +114,17 @@ int main() {
 		const XePlatformDesc &d = kXePlatforms[i];
 		const bool g31 = d.platform == XE_BATTLEMAGE && !d.subplatform;
 		CHECK(!d.supported || !d.testerBootArg, "%s: supported and a tester boot-arg", d.name);
-		CHECK(!d.testerBootArg == !g31, "%s: only BMG-G31 has a tester boot-arg", d.name);
+		CHECK(!!d.testerBootArg == (g31 || same(d.name, "MTL")), "%s: BMG-G31 and MTL have a tester boot-arg", d.name);
 		CHECK(!d.testerBootArg || (d.testerBootArg[0] != '-' && strstr(d.missing, d.testerBootArg)),
 			"%s: tester boot-arg %s (no leading '-'), named in the refusal line", d.name, d.testerBootArg);
 	}
+
+	const auto *mtl = xePlatformFind(0x7d55);
+	CHECK(mtl && !mtl->supported && xeTesterAllowed(mtl, 0x7d55, true, 0), "MTL opt-in");
+	CHECK(mtl && !xeTesterAllowed(mtl, 0x7d55, false, 0) && !xeTesterAllowed(mtl, 0x7d55, true, 0x7d55) &&
+		!xeTesterAllowed(mtl, 0x7d45, true, 0), "MTL missing argument, XeProbe and sibling exclusions");
+	CHECK(mtl && xeFwMatches(mtl->gucFw, "mtl_guc_70.bin") && !xeFwMatches(mtl->gucFw, "bmg_guc_70.bin") &&
+		!xeFwMatches(nullptr, "mtl_guc_70.bin") && !xeFwMatches(mtl->gucFw, nullptr), "MTL firmware selection");
 
 	// 3. BMG-G21 = the constants the code used before (file:line at b17eac9)
 	const XePlatformDesc *b = xePlatformFind(0xe20b);

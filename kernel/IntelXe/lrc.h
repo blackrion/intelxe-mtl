@@ -31,54 +31,14 @@
 #pragma once
 #include <stdint.h>
 
-#define LRC_NOP(x) (0x80 | (x))
-#define LRC_LRI(count, flags) ((flags) << 6 | (count))
-#define LRC_POSTED 1
-#define LRC_REG(x) ((x) >> 2)
-#define LRC_REG16(x) (((x) >> 9) | 0x80), (((x) >> 2) & 0x7f)
+#include "xe_probe_lrc.inc"
 
-#define XE2_CTX_COMMON \
-	LRC_NOP(1), \
-	LRC_LRI(15, LRC_POSTED), \
-	LRC_REG16(0x244), LRC_REG(0x034), LRC_REG(0x030), LRC_REG(0x038), LRC_REG(0x03c), LRC_REG(0x168), LRC_REG(0x140), \
-	LRC_REG(0x110), LRC_REG(0x1c0), LRC_REG(0x1c4), LRC_REG(0x1c8), LRC_REG(0x180), LRC_REG16(0x2b4), LRC_REG(0x120), \
-	LRC_REG(0x124), \
-	LRC_NOP(1), \
-	LRC_LRI(9, LRC_POSTED), \
-	LRC_REG16(0x3a8), LRC_REG16(0x3ac), LRC_REG(0x108), LRC_REG16(0x284), LRC_REG16(0x280), LRC_REG16(0x27c), \
-	LRC_REG16(0x278), LRC_REG16(0x274), LRC_REG16(0x270)
-
-static const uint8_t xe2_rcs_offsets[] = {
-	XE2_CTX_COMMON,
-	LRC_NOP(2),
-	LRC_LRI(2, LRC_POSTED),
-	LRC_REG16(0x5a8), LRC_REG16(0x5ac),
-	LRC_NOP(6),
-	LRC_LRI(1, 0),
-	LRC_REG(0x0c8),
-	0
-};
-
-static const uint8_t xe2_xcs_offsets[] = {
-	XE2_CTX_COMMON,
-	0
-};
-
-static const uint8_t xe2_bcs_offsets[] = {
-	LRC_NOP(1),
-	LRC_LRI(15, LRC_POSTED),
-	LRC_REG16(0x244), LRC_REG(0x034), LRC_REG(0x030), LRC_REG(0x038), LRC_REG(0x03c), LRC_REG(0x168), LRC_REG(0x140),
-	LRC_REG(0x110), LRC_REG(0x1c0), LRC_REG(0x1c4), LRC_REG(0x1c8), LRC_REG(0x180), LRC_REG16(0x2b4), LRC_REG(0x120),
-	LRC_REG(0x124),
-	LRC_NOP(1),
-	LRC_LRI(9, LRC_POSTED),
-	LRC_REG16(0x3a8), LRC_REG16(0x3ac), LRC_REG(0x108), LRC_REG16(0x284), LRC_REG16(0x280), LRC_REG16(0x27c),
-	LRC_REG16(0x278), LRC_REG16(0x274), LRC_REG16(0x270),
-	LRC_NOP(4 + 8 + 1),
-	LRC_LRI(2, LRC_POSTED),
-	LRC_REG16(0x200), LRC_REG16(0x204),
-	0
-};
+// DRM render/copy/video/enhance/compute -> GuC. Production Xe2 compute retains its XCS list.
+static inline const uint8_t *xeLrcOffsets(uint32_t gfx, unsigned drm) {
+	static constexpr uint8_t classes[] = {0, 3, 1, 2, 4};
+	if (gfx >= 2000 && drm == 4) return xp_xe2_xcs_offsets;
+	return drm < 5 ? regOffsets(gfx, classes[drm]) : nullptr;
+}
 
 // MI commands (instructions/xe_mi_commands.h, xe_instr_defs.h)
 #define MI_INSTR(op) ((uint32_t)(op) << 23)
@@ -115,7 +75,7 @@ static inline void lrcSetOffsets(uint32_t *regs, const uint8_t *data, uint32_t b
 		uint8_t count = *data & 0x3f, flags = *data >> 6;
 		data++;
 		*regs = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(count) | MI_LRI_LRM_CS_MMIO;
-		if (flags & LRC_POSTED) *regs |= MI_LRI_FORCE_POSTED;
+		if (flags & 1) *regs |= MI_LRI_FORCE_POSTED;
 		regs++;
 		do {
 			uint32_t offset = 0;
@@ -129,4 +89,10 @@ static inline void lrcSetOffsets(uint32_t *regs, const uint8_t *data, uint32_t b
 		} while (--count);
 	}
 	*regs = MI_BATCH_BUFFER_END | 1;
+}
+
+static inline void xeLrcRoot(uint32_t *regs, uint64_t root, bool hasAsid, uint32_t asid) {
+	regs[CTX_PDP0_UDW] = (uint32_t)(root >> 32);
+	regs[CTX_PDP0_LDW] = (uint32_t)root;
+	if (hasAsid) regs[CTX_ASID] = asid;
 }

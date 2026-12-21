@@ -1,18 +1,18 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# fetch.sh: download the Battlemage GuC and HuC firmware from linux-firmware into this directory and check them.
+# fetch.sh: download the Meteor Lake GuC and Battlemage GuC and HuC firmware from linux-firmware into this directory and check them.
 #
-#   firmware/fetch.sh            fetch bmg_guc_70.bin and bmg_huc.bin (skips files that are already present and good)
+#   firmware/fetch.sh            fetch mtl_guc_70.bin, bmg_guc_70.bin and bmg_huc.bin (skips files that are already present and good)
 #   LINUX_FIRMWARE_REF=<tag> firmware/fetch.sh    fetch from another linux-firmware tag or commit (default: tag 20261019,
 #                                the last with GuC 70.72.1 for BMG; main moved to 70.83.0 on 14 Nov 2026)
 #   firmware/fetch.sh --probe [STEM...]   also the GuC images XeProbe builds in for stage 3 on other Intel GPUs
 #                                (probe-guc.sha256: tgl adlp dg1 dg2 mtl lnl ptl, or only the stems named, e.g. lnl),
 #                                from the linux-firmware tag that file pins (LINUX_FIRMWARE_PROBE_REF overrides it)
 #
-# The blobs are Intel's redistributable binaries under LICENSE.xe (linux-firmware LICENSES/LICENSE.xe, copied here).
+# The blobs are Intel's redistributable binaries under LICENSE.xe and LICENSE.i915.
 # They are not committed to this repository. kernel/IntelXe/build.py builds them into IntelXe.kext and checks the same
 # sha256 values; a newer linux-firmware may carry newer firmware, in which case the check fails on purpose: the kext
-# was brought up and tested with exactly these versions (GuC 70.72.1, HuC 8.2.10).
+# requires the pinned images.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 REF=${LINUX_FIRMWARE_REF:-20261019}
@@ -55,7 +55,7 @@ fetch bmg_guc_70.bin de81c75f46a127c33cd59f604d800e9ffc7ed3495967ba0d8767cd6985a
 fetch bmg_huc.bin    747452aa8c4ed7760c68a80f3d913eafde9304d6f4db481e3f2aebb0a818bf15   # HuC 8.2.10
 
 # XeProbe's GuC images (--probe): the list, the paths and the pinned tag are in probe-guc.sha256
-[ $PROBE = 1 ] || exit 0
+if [ "$PROBE" = 0 ] || [ -n "$STEMS" ]; then STEMS="$STEMS mtl"; fi
 PREF=${LINUX_FIRMWARE_PROBE_REF:-$(sed -nE 's/.*linux-firmware tag ([0-9A-Za-z._-]+).*/\1/p' "$PINS" | head -1)}
 [ -n "$PREF" ] || { echo "$PINS names no linux-firmware tag" >&2; exit 1; }
 bad=0
@@ -66,6 +66,6 @@ while read -r want path ver; do
 		case " $STEMS " in *" ${name%_guc_70.bin} "*) ;; *) continue;; esac
 	fi
 	fetch "$name" "$want" "$path" "$PREF" || bad=1
-	[ -f "$HERE/$name" ] && echo "        $name: GuC $ver, for XeProbe stage 3 (linux-firmware $PREF $path)"
+	[ -f "$HERE/$name" ] && echo "        $name: GuC $ver, (linux-firmware $PREF $path)"
 done < "$PINS"
 exit $bad

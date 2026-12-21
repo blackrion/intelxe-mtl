@@ -11,7 +11,8 @@
 #include <IOKit/IOWorkLoop.h>
 #include <kern/thread_call.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include "xe_platform.h"
+#include "xe_m1a.h"
+extern const XePlatformDesc *gXePlat;
 #include "xe_pmt.h"
 #include "xe_pcode.h"   // PCODE_MAILBOX, PCODE_DATA0/1, PCODE_READY, DGFX_*, the power-limit words
 #include "xe_sensors.h"   // debug.intelxe.sensors / sensors_raw: the sample and its text
@@ -141,6 +142,7 @@ private:
 	void programPatMocs(uint32_t gt = 0);
 	// rb8d inval: nullptr waits for the GGTT invalidation inside; else its seqno goes there for the caller to wait for
 	// (xeGgttInvalWait) once it has dropped its locks
+	int checkGop();
 	int ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt = 0, uint32_t *inval = nullptr);
 	int ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt = 0, bool uc = false, uint32_t *inval = nullptr);
 	IOBufferMemoryDescriptor *alloc(size_t len, bool contiguous);
@@ -178,7 +180,7 @@ public:
 	// xe_core.cpp: the device behind the user client (bringUp with gDevLock held)
 	int bringUp();
 	void pcStart();        // SLPC start and parameters, GuC RC (xe_guc_pc_start, xe_guc_rc_enable): bring-up and GT reset
-	int gtReset();         // xe_gt.c gt_reset_worker: GDRST full, then the GT, GuC and CT set up again (gDevLock)
+	int gtReset(bool bootstrap = false);         // xe_gt.c gt_reset_worker: GDRST full, then the GT, GuC and CT set up again (gDevLock)
 	void gtStop();         // xe_gt_shutdown: GDRST full only (gDevLock)
 	void gpuSuspend();     // xe_gt_suspend: GuC CLIENT_SOFT_RESET, interrupts off (gDevLock)
 	int gpuResume();       // xe_pm_resume: ReBAR, pcode, GGTT, GT/GuC/CT/SLPC, interrupts (gDevLock)
@@ -238,7 +240,7 @@ public:
 	// xe_device_wmb on dGFX: the CPU's write-combined stores to VRAM through BAR2 are pushed out (sfence) and ordered
 	// before what follows by a posted MMIO write (VF_CAP_REG 0x1901f8, which needs no forcewake), as xe does after
 	// writing a ring or a CT buffer in VRAM (xe_lrc_write_ring, h2g_write).
-	void deviceWmb() { asm volatile("sfence" : : : "memory"); wr(0x1901f8, 0); }
+	void deviceWmb() { asm volatile("sfence" : : : "memory"); if (xePlatformWmbMmio(gXePlat)) wr(0x1901f8, 0); }
 	// xe_device_l2_flush (Wa_16023588340): XE2_GLOBAL_INVAL under GT forcewake, waited up to 1 ms; false on timeout.
 	// debug.intelxe.l2flush_fw picks the domains (0 GT + render, 1 GT alone as Linux), debug.intelxe.l2flush_us times it.
 	bool l2Flush();
@@ -278,18 +280,14 @@ public:
 extern IntelXe *gDev;
 // The platform descriptor of the device IntelXe started on (xe_platform.h; xe->info as xe_pci_probe fills it), and that
 // device's id. Set once in IntelXe::start before anything else runs, never cleared: only supported entries get here.
-extern const XePlatformDesc *gXePlat;
 extern uint16_t gXePlatId;
 static inline IOMemoryMap *gDevVram() { return gDev->vramMap(); }
 
 
-// GGTT layout above the 8 MB WOPCM (bring-up objects), then a 16 MB window per exec queue LRC from lrcPoolG.
-static constexpr uint32_t fwG = 0x800000, adsG = 0x900000, ctG = 0x1400000, miscG = 0x1500000, lrcG = 0x1600000;
-static constexpr uint32_t hwspOff = 0, targetOff = 0x1000;                             // inside misc
-static constexpr uint32_t ringSize = 0x4000, lrcSize = 0x2000;                         // copy class: PPHWSP + 1 page
+// GGTT layout above the 8 MB WOPCM (bring-up objects), then the platform LRC pool.
 // Misc pages: BCS0 HWSP at 0, test target at 0x1000, per-engine HWSPs from 0x2000 (RCS0, CCS0-3), zeroed golden
 // contexts per GuC class (xe_gt_lrc_size: copy 8 KB, render 16 KB, compute 12 KB on Xe2).
-static constexpr uint32_t goldenOff = 0x8000, goldenRcsOff = 0xa000, goldenCcsOff = 0xe000, miscSize = 0x11000;
+static inline XeLrcLayout lrcLayout() { return xeLayout(gXePlat->graphicsVerx100); }
 
 // The primary GT's engines (xe_hw_engine.c engine_infos) this driver drives.
 struct XeEngine {
@@ -320,8 +318,7 @@ static inline uint64_t umDpaFor(uint64_t vramUsableEnd) {
 	return vramUsableEnd > kUmBytes + (64ull << 20) ? (vramUsableEnd - kUmBytes) & ~0xffffull : 0;
 }
 extern int gDeferAsync;
-static constexpr uint32_t lrcPoolG = 0x2000000, seqnoG = 0x1f00000;
-// Media GuC objects, past the LRC pool (lrcPoolG + 4096 slots x 32 KB = 0xa000000): ADS (+9 MB private data), CT,
+// Media GuC objects, past the Xe2 LRC pool (0x2000000 + 4096 slots x 32 KB = 0xa000000): ADS (+9 MB private data), CT,
 // misc (VCS0/VCS2/VECS0/VECS1 HWSPs, test target, zeroed golden contexts for the video and video-enhance classes,
 // xe_gt_lrc_size 8 KB each on Xe2), test LRCs (VCS0, VCS2).
 static constexpr uint32_t mAdsG = 0xb000000, mCtG = 0xc000000, mMiscG = 0xc100000, mLrcG = 0xc200000;
@@ -332,6 +329,8 @@ static constexpr uint32_t mSlpcG = 0xc300000, mHucG = 0xc400000;
 // engact: the GuC engine activity buffers (12 KB each: metadata page, activity data), primary after its SLPC page
 // (0x1580000, 8 KB), media after the HuC image
 static constexpr uint32_t eaG = 0x1590000, mEaG = 0xc500000;
+static_assert(seqnoG + kSlots * 16 <= xeLayout(2001).pool && xeLayout(2001).end() <= umG &&
+	umG + kUmBytes <= mAdsG && mEaG + 0x3000 <= xeLayout(1270).pool, "GGTT pools");
 static constexpr uint32_t HUC_KERNEL_LOAD_INFO = 0xc1dc;   // HUC_LOAD_SUCCESSFUL bit 0 (media GT: +0x380000)
 extern int gMediaSlpc;
 extern int gSlpcMin, gSlpcMax, gSlpcIgnoreEff, gSlpcStrategy, gSlpcProfile, gSlpcParamId, gSlpcParamVal;

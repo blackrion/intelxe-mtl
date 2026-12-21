@@ -17,7 +17,8 @@ image below. A missing image only makes stage 3 report it.
 MacKernelSDK (https://github.com/acidanthera/MacKernelSDK, APSL-2.0) is a build dependency and is not vendored: pass
 --sdk, set MACKERNELSDK, or clone it to <repo>/external/MacKernelSDK.
 
-The GuC firmware is built in from bmg_guc_70.bin (linux-firmware xe/bmg_guc_70.bin) and the HuC firmware from
+Meteor Lake requires i915/mtl_guc_70.bin pinned by probe-guc.sha256, also with --no-probe-guc.
+The Battlemage GuC firmware is built in from bmg_guc_70.bin (linux-firmware xe/bmg_guc_70.bin) and the HuC firmware from
 bmg_huc.bin (xe/bmg_huc.bin, HuC 8.2.10, GSC CPD layout), both checked by sha256. They are Intel's redistributable
 binaries under LICENSE.xe and are not in git: run firmware/fetch.sh first (or pass --firmware DIR).
 """
@@ -35,6 +36,7 @@ HUC_SHA='747452aa8c4ed7760c68a80f3d913eafde9304d6f4db481e3f2aebb0a818bf15'  # Hu
 # kexts match it in a personality of its own ("<kext>-G31"); IntelXe::start refuses it unless the tester boot-arg
 # -intelxe_allow_g31 is set (the entry's testerBootArg), and IntelXeFB attaches only after IntelXe brought the card up
 # (IntelXeReady). tools/parity/devices.py checks these ids against the kernel's G31 entry.
+MTL_TESTER_MATCH='0x7d558086'
 G31_TESTER_MATCH='0xe2208086 0xe2218086 0xe2228086 0xe2238086'
 def run(cmd): subprocess.run([str(x) for x in cmd],check=True,cwd=HERE)
 def main():
@@ -45,7 +47,7 @@ def main():
  p.add_argument('--output',type=Path,default=REPO/'build')
  p.add_argument('--sdk',type=Path,default=Path(os.environ.get('MACKERNELSDK',REPO/'external/MacKernelSDK')),
   help='MacKernelSDK checkout (default: $MACKERNELSDK or <repo>/external/MacKernelSDK)')
- p.add_argument('--firmware',type=Path,default=REPO/'firmware',help='directory with bmg_guc_70.bin and bmg_huc.bin')
+ p.add_argument('--firmware',type=Path,default=REPO/'firmware',help='directory with mtl_guc_70.bin, bmg_guc_70.bin and bmg_huc.bin')
  p.add_argument('--only',choices=['IntelXe','IntelXeFB'],help='build one kext only')
  p.add_argument('--surfvram',type=int,choices=range(0,4),help='IntelXeSurfVramDefault in the personality: debug.intelxe.surfvram at boot (boot-arg intelxe_surfvram=N wins)')
  a=p.parse_args();out=a.output.resolve()
@@ -60,21 +62,23 @@ def main():
   '-DDRIVER_PRIVATE','-DAPPLE','-DNeXT','-fno-common','-Wall','-Wextra','-Wno-unused-parameter','-Wno-deprecated-declarations',
   '-fdebug-compilation-dir=.']
  if a.only in (None,'IntelXe'):
-  for fwname,sha,name,inc in ((GUC,GUC_SHA,'kGucFw','guc_fw.inc'),(HUC,HUC_SHA,'kHucFw','huc_fw.inc')):
+  pins={}
+  for line in (REPO/'firmware/probe-guc.sha256').read_text().splitlines():
+   w=line.split()
+   if len(w)==3 and not line.startswith('#'): pins[Path(w[1]).name]=(w[0],w[2])
+  mtl='mtl_guc_70.bin'
+  for fwname,sha,name,inc in ((mtl,pins[mtl][0],'kMtlGucFw','mtl_guc_fw.inc'),(GUC,GUC_SHA,'kGucFw','guc_fw.inc'),(HUC,HUC_SHA,'kHucFw','huc_fw.inc')):
    src=a.firmware.resolve()/fwname
    if not src.is_file(): sys.exit(f'{src} is missing: run firmware/fetch.sh first')
    fw=src.read_bytes()
-   assert hashlib.sha256(fw).hexdigest()==sha, f'{src}: unexpected sha256'
-   (objdir/inc).write_text(f'static const uint8_t {name}[] __attribute__((aligned(16))) = {{\n'+
+   if hashlib.sha256(fw).hexdigest()!=sha: sys.exit(f'{src}: unexpected sha256')
+   linkage='extern' if fwname==mtl else 'static'
+   (objdir/inc).write_text(f'{linkage} const uint8_t {name}[] __attribute__((aligned(16))) = {{\n'+
     '\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+f'\n}};\nstatic const uint32_t {name}Size = {len(fw)};\n'+
     f'static const char {name}Name[] = "{fwname}";\n')   # IntelXe::start: the platform descriptor must name this file
   # XeProbe: whatever other GuC images are in the firmware directory. firmware/probe-guc.sha256 pins one per family
   # (firmware/fetch.sh --probe fetches them); another linux-firmware release's image is built in too, and said so:
   # stage 3 prints the version it loads, and debug.xeprobe.info lists every image built in.
-  pins={}
-  for line in (REPO/'firmware/probe-guc.sha256').read_text().splitlines():
-   w=line.split()
-   if len(w)==3 and not line.startswith('#'): pins[Path(w[1]).name]=(w[0],w[2])
   probe=[]
   for stem in ('tgl','adlp','dg1','dg2','mtl','lnl','ptl'):
    f=a.firmware.resolve()/f'{stem}_guc_70.bin'
@@ -89,6 +93,9 @@ def main():
   probe_stems=' '.join(s for s,_ in probe)
   inc='struct XpFw { const char *name; const uint8_t *data; uint32_t size; };\n'
   for stem,fw in probe:
+   if stem=='mtl':
+    inc+='extern const uint8_t kMtlGucFw[];\n#define kXpFw_mtl kMtlGucFw\n'
+    continue
    inc+=f'static const uint8_t kXpFw_{stem}[] __attribute__((aligned(16))) = {{\n'+'\n'.join(','.join(str(b) for b in fw[i:i+64])+',' for i in range(0,len(fw),64))+'\n};\n'
   inc+='static const XpFw kXpFw[] = {'+''.join(f'{{"{s}", kXpFw_{s}, {len(fw)}}},' for s,fw in probe)+'{nullptr, nullptr, 0}};\n'
   inc+=f'static const uint32_t kXpFwCount = {len(probe)};\n'
@@ -133,7 +140,7 @@ def main():
    XeProbeGuC=probe_stems)   # the families whose GuC image is built in (release/package.sh checks all seven)
   kext('IntelXe','io.github.yusufklncc.IntelXe',['IntelXe.cpp','xe_core.cpp','xe_vram.cpp','IntelXeClient.cpp','xe_probe.cpp','xe_fd.cpp',
    'xe_platform.cpp','xe_uapi_args.cpp','xe_aspm.cpp'],libs,intelxepers,
-   dict(OSBundleRequired='Root'),opt=intelxeopt,more={'XeProbe':xeprobe})
+   dict(OSBundleRequired='Root'),opt=intelxeopt,more={'XeProbe':xeprobe,'IntelXe-MTL':dict(IOClass='IntelXe',IOProviderClass='IOPCIDevice',IOPCIMatch=MTL_TESTER_MATCH,**intelxepers)})
  # IntelXeFB links IOGraphicsFamily, so it goes into the AuxKC (/Library/Extensions + kmutil), not OpenCore.
  # IOMatchCategory IOFramebuffer lets it sit on the GPU beside IntelXe and NMXAccel. It matches at boot from the AuxKC
  # (2026-10-29, "boot1": no more IOPropertyMatch intelxe-fb-armed / LaunchDaemon load); off with -intelxe_nofb or in safe mode.

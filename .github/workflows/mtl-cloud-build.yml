@@ -1,0 +1,266 @@
+name: Meteor Lake macOS 26 Full Stack Build
+
+on:
+  push:
+    branches:
+      - mtl-cloud-build
+  workflow_dispatch:
+    inputs:
+      release_plugin:
+        description: "Build NVMTLDriver with RELEASE=1 (quieter syslog)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  build-mtl-stack:
+    runs-on: macos-26
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect runner environment
+        run: |
+          sw_vers
+          uname -a
+          xcodebuild -version
+          xcrun --show-sdk-path
+          brew --version
+          python3 --version
+          rustc --version || true
+          cargo --version || true
+          /usr/bin/arch -x86_64 /usr/bin/true && echo "Rosetta: available" || echo "Rosetta: unavailable"
+
+      - name: Install build dependencies (Homebrew + Python + Rust x86_64)
+        run: |
+          set -euo pipefail
+          brew update
+          brew install meson ninja pkg-config spirv-llvm-translator spirv-tools
+
+          SPIRV_PREFIX="$(brew --prefix spirv-llvm-translator)"
+          LLVM_DEP="$(brew deps --direct spirv-llvm-translator | grep -E '^llvm(@[0-9]+)?$' | head -n 1 || echo llvm)"
+          LLVM_PREFIX="$(brew --prefix "$LLVM_DEP")"
+          SPIRV_TOOLS_PREFIX="$(brew --prefix spirv-tools)"
+          echo "Using LLVM formula: $LLVM_DEP ($LLVM_PREFIX)"
+          echo "Using SPIRV-LLVM-Translator: $SPIRV_PREFIX"
+          echo "Using SPIRV-Tools: $SPIRV_TOOLS_PREFIX"
+
+          # Install Python packages into the exact interpreter that Homebrew's meson uses
+          MESON_BIN="$(command -v meson)"
+          MESON_PY="$(head -n 1 "$MESON_BIN" | sed 's/^#!//')"
+          echo "Meson Python: $MESON_PY"
+          "$MESON_PY" -m pip install --break-system-packages --upgrade mako packaging pyyaml || \
+            ( "$MESON_PY" -m ensurepip && "$MESON_PY" -m pip install --break-system-packages --upgrade mako packaging pyyaml )
+
+          # Ensure rustup + x86_64-apple-darwin target
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add x86_64-apple-darwin
+          rustc --version
+          cargo --version
+
+          {
+            echo "LLVM_PREFIX=$LLVM_PREFIX"
+            echo "SPIRV_PREFIX=$SPIRV_PREFIX"
+            echo "SPIRV_TOOLS_PREFIX=$SPIRV_TOOLS_PREFIX"
+            echo "PKG_CONFIG_PATH=$LLVM_PREFIX/lib/pkgconfig:$SPIRV_PREFIX/lib/pkgconfig:$SPIRV_TOOLS_PREFIX/lib/pkgconfig"
+            echo "CMAKE_PREFIX_PATH=$LLVM_PREFIX:$SPIRV_PREFIX:$SPIRV_TOOLS_PREFIX"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch MacKernelSDK, Vulkan-Headers, and pinned GuC/HuC firmware
+        run: |
+          set -euo pipefail
+          mkdir -p external
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git external/MacKernelSDK
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git external/Vulkan-Headers
+          firmware/fetch.sh --probe
+
+      - name: Run kernel host tests and device parity check
+        run: |
+          set -euo pipefail
+          python3 tools/parity/devices.py
+          mkdir -p build/host-tests
+
+          run_test() {
+            local name="$1"; shift
+            echo "  test $name"
+            xcrun clang++ -std=c++17 -O2 -Wall -Wextra -pthread "$@" -o "build/host-tests/$name"
+            "./build/host-tests/$name"
+          }
+
+          for src in kernel/IntelXe/tests/*_test.cpp; do
+            name="$(basename "$src" .cpp)"
+            extra=()
+            case "$name" in
+              mtl_m1a_test|pcode_test|platform_test|pmt_test)
+                extra+=(kernel/IntelXe/xe_platform.cpp) ;;
+              mtl_m1b_test)
+                extra+=(kernel/IntelXe/xe_platform.cpp kernel/IntelXe/xe_uapi_args.cpp) ;;
+              lr_test|uapi_test)
+                extra+=(kernel/IntelXe/xe_uapi_args.cpp) ;;
+            esac
+            run_test "$name" -Ikernel/IntelXe "$src" ${extra[@]+"${extra[@]}"}
+          done
+
+          for src in kernel/IntelXeFB/tests/*_test.cpp; do
+            name="$(basename "$src" .cpp)"
+            extra=()
+            case "$name" in
+              edidhpd_test|plan_test)
+                extra+=(kernel/IntelXeFB/IntelXeEdid.cpp) ;;
+            esac
+            run_test "$name" -Ikernel/IntelXeFB "$src" ${extra[@]+"${extra[@]}"}
+          done
+
+          echo "All 34 kernel host tests passed."
+
+      - name: Build IntelXe.kext and IntelXeFB.kext (x86_64)
+        run: |
+          set -euo pipefail
+          python3 kernel/IntelXe/build.py --output build/kernel
+          file build/kernel/IntelXe.kext/Contents/MacOS/IntelXe
+          file build/kernel/IntelXeFB.kext/Contents/MacOS/IntelXeFB
+
+      - name: Clone and patch Mesa (f01e9b07a91 + mesa/apply.sh)
+        run: |
+          set -euo pipefail
+          MESA_SHA=f01e9b07a91f7e7ab730edfbb383b083f146067b
+          mkdir -p external/mesa
+          git -C external/mesa init
+          git -C external/mesa remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          if ! git -C external/mesa fetch --depth 1 origin "$MESA_SHA"; then
+            rm -rf external/mesa
+            git clone --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git external/mesa
+          fi
+          git -C external/mesa checkout "$MESA_SHA"
+          mesa/apply.sh external/mesa
+
+      - name: Build host mesa_clc + vtn_bindgen2 and cross-build libvulkan_intel.dylib (x86_64)
+        run: |
+          set -euo pipefail
+          # Keep Apple /usr/bin/clang first on PATH; append Homebrew LLVM/SPIR-V tools for llvm-config lookup
+          export PATH="$PATH:$LLVM_PREFIX/bin:$SPIRV_TOOLS_PREFIX/bin"
+          EXTRA_CLC=()
+          if grep -q "'precomp-compiler'" external/mesa/meson.options 2>/dev/null; then
+            EXTRA_CLC+=(-Dprecomp-compiler=enabled)
+          fi
+
+          meson setup external/mesa/build-clc external/mesa \
+            -Dbuildtype=release -Dplatforms= -Dgallium-drivers= -Dvulkan-drivers= \
+            -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+            -Dllvm=enabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true ${EXTRA_CLC[@]+"${EXTRA_CLC[@]}"} \
+            -Dzstd=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
+            -Dperfetto=false -Dbuild-tests=false -Dxmlconfig=disabled -Dexpat=disabled
+
+          ninja -C external/mesa/build-clc src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2
+          mkdir -p external/mesa-clc-bin
+          cp external/mesa/build-clc/src/compiler/clc/mesa_clc external/mesa-clc-bin/
+          cp external/mesa/build-clc/src/compiler/spirv/vtn_bindgen2 external/mesa-clc-bin/
+          export PATH="$PWD/external/mesa-clc-bin:$PATH"
+          export DYLD_FALLBACK_LIBRARY_PATH="$LLVM_PREFIX/lib:$SPIRV_PREFIX/lib:$SPIRV_TOOLS_PREFIX/lib:/usr/lib"
+          mesa_clc --help >/dev/null 2>&1 || true
+          vtn_bindgen2 --help >/dev/null 2>&1 || true
+
+          export MESA_SRC="$PWD/external/mesa"
+          export MESA_GIT_SHA1_OVERRIDE=a3ad934832
+          mesa/configure.sh
+          ninja -C "$MESA_SRC/build" src/intel/vulkan/libvulkan_intel.dylib
+          file "$MESA_SRC/build/src/intel/vulkan/libvulkan_intel.dylib"
+
+      - name: Build NullMoth stack (translator, plugin, NMXAccel, NMXAGDC, ICD, tests)
+        env:
+          TARGET_MACOS: "26"
+        run: |
+          set -euo pipefail
+          EXTRA_ENV=()
+          if [ "${{ inputs.release_plugin }}" = "true" ]; then
+            export RELEASE=1
+          fi
+          export MESA_INCLUDE="$PWD/external/mesa/include"
+          export ANV_DYLIB="$PWD/external/mesa/build/src/intel/vulkan/libvulkan_intel.dylib"
+          export OUT="$PWD/build/nullmoth"
+          export MACOS_SDK="$(xcrun --show-sdk-path)"
+          nullmoth/build/build-intelxe.sh all
+
+      - name: Run GPU-less Metal plugin host tests (x86_64 via Rosetta if available)
+        run: |
+          set -euo pipefail
+          OUT="$PWD/build/nullmoth"
+          if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            "$OUT/refl_host" "$OUT/NVMTLDriver.bundle" "$OUT/refl"
+            "$OUT/link_host" "$OUT/NVMTLDriver.bundle" "$OUT/link"
+            "$OUT/tile_host" "$OUT/NVMTLDriver.bundle" "$OUT/tile"
+            "$OUT/m4_host" "$OUT/NVMTLDriver.bundle"
+          else
+            echo "Rosetta unavailable on runner; skipping x86_64 bundle host tests."
+          fi
+
+      - name: Package Meteor Lake macOS 26 bundle and verify architectures
+        run: |
+          set -euo pipefail
+          DIST="$PWD/dist/intelxe-mtl-macos26-x86_64"
+          rm -rf "$PWD/dist"
+          mkdir -p "$DIST/kexts" "$DIST/GPUBundles" "$DIST/tests"
+
+          cp -R build/kernel/IntelXe.kext "$DIST/kexts/"
+          cp -R build/kernel/IntelXeFB.kext "$DIST/kexts/"
+          cp -R build/nullmoth/NMXAccel.kext "$DIST/kexts/"
+          cp -R build/nullmoth/NMXAGDC.kext "$DIST/kexts/"
+
+          cp -R build/nullmoth/NVMTLDriver.bundle "$DIST/GPUBundles/"
+          cp -R build/nullmoth/nvmtl "$DIST/GPUBundles/"
+          cp build/nullmoth/nvmtl-allow.txt "$DIST/GPUBundles/"
+
+          for t in mtl_smoke xlate_check mtl_cube_read mtl_props mtl_f32filter mtl_timestamps \
+                   mtl_gpu_icb mtl_reflection mtl4_compiler mtl4_e2e uma_test refl_host link_host tile_host m4_host; do
+            [ -f "build/nullmoth/$t" ] && cp "build/nullmoth/$t" "$DIST/tests/"
+          done
+          cp -R build/nullmoth/refl build/nullmoth/link build/nullmoth/tile "$DIST/tests/"
+
+          echo "=== Verifying x86_64 Mach-O outputs ==="
+          for bin in \
+            "$DIST/kexts/IntelXe.kext/Contents/MacOS/IntelXe" \
+            "$DIST/kexts/IntelXeFB.kext/Contents/MacOS/IntelXeFB" \
+            "$DIST/kexts/NMXAccel.kext/Contents/MacOS/NMXAccel" \
+            "$DIST/kexts/NMXAGDC.kext/Contents/MacOS/NMXAGDC" \
+            "$DIST/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" \
+            "$DIST/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib" \
+            "$DIST/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis" \
+            "$DIST/GPUBundles/nvmtl/libvulkan_intel.dylib"; do
+            info="$(file "$bin")"
+            echo "$info"
+            echo "$info" | grep -q "x86_64"
+          done
+
+          (cd "$DIST" && find kexts GPUBundles tests -type f | sort | xargs shasum -a 256) > "$DIST/SHA256SUMS.txt"
+          tar -czf "$PWD/dist/intelxe-mtl-macos26-x86_64.tar.gz" -C "$PWD/dist" intelxe-mtl-macos26-x86_64
+          shasum -a 256 "$PWD/dist/intelxe-mtl-macos26-x86_64.tar.gz" | tee "$PWD/dist/intelxe-mtl-macos26-x86_64.tar.gz.sha256"
+
+          {
+            echo "## Meteor Lake macOS 26 Build Summary"
+            echo ""
+            echo "- Commit: \`$(git rev-parse --short HEAD)\`"
+            echo "- SDK: \`$(xcrun --show-sdk-path)\`"
+            echo "- Archive: \`intelxe-mtl-macos26-x86_64.tar.gz\`"
+            echo ""
+            echo "### Key Binaries (SHA-256)"
+            echo '```'
+            grep -E 'Contents/MacOS/(IntelXe|IntelXeFB|NMXAccel|NMXAGDC|NVMTLDriver|libnvmtl_translate\.dylib|nvmtl-air-dis)$|nvmtl/libvulkan_intel\.dylib$' "$DIST/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: intelxe-mtl-macos26-x86_64
+          path: |
+            dist/intelxe-mtl-macos26-x86_64.tar.gz
+            dist/intelxe-mtl-macos26-x86_64.tar.gz.sha256
+          retention-days: 30

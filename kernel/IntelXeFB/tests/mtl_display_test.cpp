@@ -48,6 +48,21 @@ static void gop() {
 	assert(!dmaRange(1ull << 46, 4096) && !dmaRange(4097, 4096) && !dmaRange(base, 0));
 }
 
+static void edidSize() {
+	using intelxeuma::edidImageMm;
+	uint8_t edid[128] = {};
+	uint16_t wMm = 0, hMm = 0;
+	assert(!edidImageMm(nullptr, 128, wMm, hMm));
+	assert(!edidImageMm(edid, 128, wMm, hMm));
+	edid[21] = 0x1e;
+	assert(!edidImageMm(edid, 128, wMm, hMm));
+	edid[22] = 0x14; // EDO142
+	assert(!edidImageMm(edid, 127, wMm, hMm));
+	assert(edidImageMm(edid, 128, wMm, hMm) && wMm == 300 && hMm == 200);
+	edid[21] = 0;
+	assert(!edidImageMm(edid, 128, wMm, hMm));
+}
+
 static void panel() {
 	using namespace intelxebl;
 	uint8_t regs[0x730] = {};
@@ -120,4 +135,4 @@ static void cursorDdb() {
 	assert(!cursorDdbSplit(0x07ff0000, 0, ~0u, plane, cursor));
 }
 
-int main() { cursorDdb(); gop(); panel(); puts("MTL display checks passed"); }
+int main() { cursorDdb(); gop(); edidSize(); panel(); puts("MTL display checks passed"); }

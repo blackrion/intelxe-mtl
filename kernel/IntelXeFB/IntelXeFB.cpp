@@ -1420,6 +1420,11 @@ public:
 		if (!info || !modeLookup(mode, &w, &h, &vt, &pclk, &ext)) return kIOReturnBadArgument;
 		bzero(info, sizeof(*info));
 		info->nominalWidth = w; info->nominalHeight = h;
+		uint16_t wMm, hMm;
+		if (fUma && intelxeuma::edidImageMm(fEdid, fEdidLen, wMm, hMm)) {
+			info->imageWidth = wMm;
+			info->imageHeight = hMm;
+		}
 		info->refreshRate = (pclk == fPclk && vt == fVT) ? fRefresh16 : (uint32_t)((pclk << 16) / ((uint64_t)fHT * vt));
 		// the default is the firmware's own timing (mode 1 unless an EDID rate above it sorted first)
 		const bool fw = mode >= 1 && mode <= fNumModes && fModes[mode - 1].why == intelxeedid::kWhyFirmware &&
@@ -3755,6 +3760,11 @@ IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCou
 		const bool scaled = t->horizontalScaled && t->verticalScaled;
 		info.nominalWidth = scaled ? t->horizontalScaled : t->horizontalActive;
 		info.nominalHeight = scaled ? t->verticalScaled : t->verticalActive;
+		uint16_t wMm, hMm;
+		if (fUma && intelxeuma::edidImageMm(fEdid, fEdidLen, wMm, hMm)) {
+			info.imageWidth = wMm;
+			info.imageHeight = hMm;
+		}
 		info.maxDepthIndex = 0;   // one depth: 32-bit direct (getPixelInformation)
 		if (scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive))
 			info.flags |= kDisplayModeAcceleratorBackedFlag;

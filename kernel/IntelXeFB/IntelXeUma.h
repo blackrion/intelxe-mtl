@@ -4,6 +4,14 @@
 
 namespace intelxeuma {
 inline bool display14(uint32_t gmd) { return (gmd >> 14) == (14u << 8); }
+
+inline bool edidImageMm(const uint8_t *edid, uint32_t len, uint16_t &wMm, uint16_t &hMm) {
+	if (!edid || len < 128 || !edid[21] || !edid[22]) return false;
+	wMm = 10 * edid[21];
+	hMm = 10 * edid[22];
+	return true;
+}
+
 // DDB register ends are inclusive. Prefer unused space in slice 0, otherwise
 // reserve the top of a zero-based GOP allocation and leave at least 512 blocks.
 inline bool cursorDdbSplit(uint32_t planeBuf, uint32_t curBuf, uint32_t curBlocks,

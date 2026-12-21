@@ -244,7 +244,7 @@ public:
 	// xe_device_l2_flush (Wa_16023588340): XE2_GLOBAL_INVAL under GT forcewake, waited up to 1 ms; false on timeout.
 	// debug.intelxe.l2flush_fw picks the domains (0 GT + render, 1 GT alone as Linux), debug.intelxe.l2flush_us times it.
 	bool l2Flush();
-	void ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt = 0);
+	bool ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt = 0);
 	void ggttInvalidateMmio(uint32_t gt) { ggttInvalidate(gt); }   // rb8d: for xeGgttInvalidate
 	IOBufferMemoryDescriptor *allocSys(size_t len, bool contiguous) { return alloc(len, contiguous); }
 	bool fwOn(bool on) { return forcewake(on); }

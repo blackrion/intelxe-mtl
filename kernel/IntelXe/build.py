@@ -149,8 +149,10 @@ def main():
  if a.only in (None,'IntelXeFB'):
   # IOPropertyMatch IntelXeReady: on macOS 26 the card can drop off the bus in the first seconds of boot; IntelXe.kext sets
   # IntelXeReady on the PCI device and re-registers it once bring-up succeeded, so the framebuffer matches only then.
+  fbpers=dict(IOProbeScore=60000,IOMatchCategory='IOFramebuffer',IOPropertyMatch=dict(IntelXeReady=True))
   kext('IntelXeFB','io.github.yusufklncc.IntelXeFB',[FBDIR/'IntelXeFB.cpp',FBDIR/'IntelXeLink.cpp',FBDIR/'IntelXeEdid.cpp'],fblibs,
-   dict(IOProbeScore=60000,IOMatchCategory='IOFramebuffer',IOPropertyMatch=dict(IntelXeReady=True)),ioclass='IntelXeFramebuffer',
+   fbpers,ioclass='IntelXeFramebuffer',
+   more={'IntelXeFB-MTL':dict(IOClass='IntelXeFramebuffer',IOProviderClass='IOPCIDevice',IOPCIMatch=MTL_TESTER_MATCH,**fbpers)},
    opt=['-O0'] if a.debug else ['-O2','-Wframe-larger-than=3072'])
   # /Library/Extensions: install.sh refuses an unsigned binary, so the kext is signed ad hoc here (IntelXe.kext stays
   # unsigned: OpenCore injects it)

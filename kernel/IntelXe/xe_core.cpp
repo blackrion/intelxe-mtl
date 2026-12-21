@@ -9332,7 +9332,7 @@ static void pinChange(XeBo *bo, SInt32 d) {
 // needed (nothing pinned). runs == nullptr (v1): the range must be one physical run (*dpa).
 int xeScanoutPin(void *task, uint64_t va, uint64_t size, uint64_t *dpa, void **pin, IntelXeDpaRun *runs, uint32_t maxRuns,
 	uint32_t *nRuns) {
-	if (!gXePlat || !gXePlat->isDgfx) return ENODEV;
+	if (!gXePlat) return ENODEV;
 	const uint64_t vmSize = xePlatformVmSize(gXePlat);
 	va &= vmSize - 1;   // vkGetBufferDeviceAddress is canonical (intel_canonical_address); binds are not
 	// size > the VM: no frame is that large, and a size near 2^64 would round below to 0 (a zero-length pin whose runs[0]
@@ -9355,13 +9355,28 @@ int xeScanoutPin(void *task, uint64_t va, uint64_t size, uint64_t *dpa, void **p
 				if (va < b.addr || va + size > b.addr + b.range) continue;
 				XeBo *bo = b.bo;
 				const uint64_t off = b.off + (va - b.addr);
-				if (!bo || !bo->vram || bo->user || (!runs && !bo->contig)) err = ENOTSUP;   // system memory, or scattered for v1
-				else if (off + size > bo->size || ((bo->dpa + off) & 0xfff) || (size & 0xfff)) err = EINVAL;
+				const bool system = !gXePlat->isDgfx;
+				if (!bo || bo->user || (system ? (!runs || !bo->sys || bo->vram) : (!bo->vram || (!runs && !bo->contig)))) err = ENOTSUP;
+				else if (off + size > bo->size || (((system ? 0 : bo->dpa) + off) & 0xfff) || (size & 0xfff)) err = EINVAL;
 				else if (bo->migrating) err = EBUSY;
 				else if (runs) {   // walk the blocks over [off, off + size)
 					uint32_t n = 0;
 					uint64_t at = 0, left = size, o = off;
-					for (VBlock *bl = bo->blocks; bl && left; at += vblockSize(bl), bl = bl->link) {
+					// The BO reference keeps the prepared DMA command alive after VM unbind.
+					while (system && left) {
+						uint64_t pa, len;
+						if (!bo->dma.lookup(o, &pa, &len)) break;
+						if (len > left) len = left;
+						if (!len || ((pa | len) & 4095) || pa >= (1ull << 46) || len > (1ull << 46) - pa) break;
+						if (n && n <= maxRuns && runs[n - 1].dpa + runs[n - 1].len == pa) runs[n - 1].len += len;
+						else {
+							if (n < maxRuns) runs[n] = {pa, len};
+							n++;
+						}
+						o += len;
+						left -= len;
+					}
+					for (VBlock *bl = system ? nullptr : bo->blocks; bl && left; at += vblockSize(bl), bl = bl->link) {
 						if (o >= at + vblockSize(bl)) continue;
 						const uint64_t from = bl->off + (o - at), len = at + vblockSize(bl) - o < left ? at + vblockSize(bl) - o : left;
 						if (n && n <= maxRuns && runs[n - 1].dpa + runs[n - 1].len == from) runs[n - 1].len += len;
@@ -9922,7 +9937,9 @@ void xeDispVramFree(void *cookie) {
 	boPut(static_cast<XeBo *>(cookie));
 }
 
+bool xeGopOverlaps(uint64_t start, uint64_t end);
 int xeDispGgttAlloc(uint64_t size, uint64_t align, bool fixed, uint32_t *ggtt) {
+	if (fixed && !gXePlat->isDgfx && xeGopOverlaps(*ggtt, *ggtt + size)) return EBUSY;
 	IOLockLock(gResLock);
 	const int err = ggttRangeAlloc(size, align, fixed, ggtt);
 	IOLockUnlock(gResLock);

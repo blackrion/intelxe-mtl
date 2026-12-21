@@ -2899,7 +2899,7 @@ int nvmtl_vk_scanout_buffer(size_t size, nvk_buffer *out, uint64_t *va, int visi
 {
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out); *va = 0;
-    if (g_integrated) return -1;
+    if (g_integrated) visible = 1; // ordinary system BO, pinned by DMA runs on bind
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
@@ -2909,7 +2909,7 @@ int nvmtl_vk_scanout_buffer(size_t size, nvk_buffer *out, uint64_t *va, int visi
     /* never a compressed type: a buffer's memoryTypeBits include Xe2's flat-CCS DEVICE_LOCAL type (anv_buffer.c), the
        first plain DEVICE_LOCAL one, and the display reads such memory as raw compressed data (fix22's corrupted lock
        screen: the scan-out buffers had taken it). Only the types a linear image may take are uncompressed. */
-    (void)nvmtl_vk_buffer_vram_type(0);   /* learns g_linear_types */
+    if (!g_integrated) (void)nvmtl_vk_buffer_vram_type(0);   /* learns g_linear_types */
     const uint32_t allowed = visible ? mr.memoryTypeBits : (mr.memoryTypeBits & g_linear_types);
     int mt = -1;
     for (uint32_t i = 0; i < g_memp.memoryTypeCount && mt < 0; i++)

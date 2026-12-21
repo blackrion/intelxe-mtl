@@ -1877,7 +1877,7 @@ void flushRange(void *p, size_t len) {
 // the PTEs again (GSM is stolen VRAM: lost in D3cold, as xe restores pinned GGTT BOs in xe_bo_restore_early). Mapping a
 // range again reuses its DMA mapping if the memory is the same; ggttClear completes it.
 // mem == nullptr: a VRAM range (dpa, len), as the LRCs in VRAM since rb7 (ggttMapVram).
-struct GgttRec { IOBufferMemoryDescriptor *mem; uint32_t ggtt, gt; DmaMap dma; uint64_t dpa; uint32_t len; bool uc; };
+struct GgttRec { IOBufferMemoryDescriptor *mem; uint32_t ggtt, gt; DmaMap dma; uint64_t dpa; uint32_t len; bool uc; bool quarantined = false; };
 static GgttRec *gGgttRec;
 static uint32_t gGgttRecN, gGgttRecCap;
 static IOLock *gGgttLock;
@@ -1974,6 +1974,12 @@ static XeStolenRanges gStolen;
 static XeGopSpan gPlanes[28];
 static unsigned gPlaneCount;
 
+bool xeGopOverlaps(uint64_t start, uint64_t end) {
+	for (unsigned i = 0; i < gPlaneCount; ++i)
+		if (gPlanes[i].overlaps(start, end)) return true;
+	return false;
+}
+
 int IntelXe::checkGop() {
 	if (gXePlat->isDgfx) return 0;
 	if (!mapBar0() || bar0->getLength() < 0x1000000) return ENXIO;
@@ -2029,12 +2035,11 @@ int IntelXe::checkGop() {
 // send_tlb_inval_ggtt uses on graphics 20 while GuC is not running (on the given GT's registers).
 int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, uint32_t *inval) {
 	if (!gGgttLock || !mem) return EINVAL;
-	if (!gXePlat->isDgfx)
-		for (unsigned i = 0; i < gPlaneCount; ++i)
-			if (gPlanes[i].overlaps(ggtt, ggtt + (uint64_t)mem->getLength())) return EBUSY;
+	if (!gXePlat->isDgfx && xeGopOverlaps(ggtt, ggtt + (uint64_t)mem->getLength())) return EBUSY;
 	IOLockLock(gGgttLock);
 	uint32_t r = 0;
 	while (r < gGgttRecN && !(gGgttRec[r].ggtt == ggtt && gGgttRec[r].gt == gt)) r++;
+	if (r < gGgttRecN && gGgttRec[r].quarantined) { IOLockUnlock(gGgttLock); return EBUSY; }
 	if (r < gGgttRecN && gGgttRec[r].mem != mem) gGgttRec[r].dma.unmap();
 	if (r == gGgttRecN) {
 		if (gGgttRecN == gGgttRecCap) {
@@ -2081,7 +2086,7 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 	// rb8d: xe_ggtt.c xe_ggtt_insert_bo of an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC, the CT) invalidates and waits
 	const uint32_t seq = xeGgttInvalidate(gt);
 	if (inval) *inval = seq;
-	else xeGgttInvalWait(seq);
+	else if (!xeGgttInvalWait(seq) && !gXePlat->isDgfx) return ETIMEDOUT;
 	return 0;
 }
 
@@ -2152,21 +2157,26 @@ void IntelXe::ggttInvalidate(uint32_t gt) {
 // rb8d: the invalidation is waited for before the DMA mapping goes and before the caller hands the range or its memory
 // out again, as ggtt_node_remove -> xe_ggtt_invalidate does for an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC); not with
 // gResLock held (the callers drop it first).
-void IntelXe::ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt) {
+bool IntelXe::ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt) {
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
 	volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(regs + 0x800000);
 	for (uint32_t off = 0; off < len; off += 4096) ggttPteWrite(regs, ggtt + off, 0);
 	(void)gsm[ggtt >> 12];
-	xeGgttInvalWait(xeGgttInvalidate(gt));
-	if (!gGgttLock) return;
+	const bool done = xeGgttInvalWait(xeGgttInvalidate(gt));
+	if (!gGgttLock) return done;
 	IOLockLock(gGgttLock);
 	for (uint32_t i = 0; i < gGgttRecN; i++)
 		if (gGgttRec[i].ggtt == ggtt && gGgttRec[i].gt == gt) {
+			if (!done && !gXePlat->isDgfx) {
+				gGgttRec[i].quarantined = true;
+				break;
+			}
 			gGgttRec[i].dma.unmap();
 			gGgttRec[i] = gGgttRec[--gGgttRecN];
 			break;
 		}
 	IOLockUnlock(gGgttLock);
+	return done;
 }
 
 IOBufferMemoryDescriptor *IntelXe::alloc(size_t len, bool contiguous) {
@@ -2587,6 +2597,7 @@ int IntelXe::gpuResume() {
 		if (r) memcpy(r, gGgttRec, n * sizeof(GgttRec));
 		IOLockUnlock(gGgttLock);
 		for (uint32_t i = 0; i < n; i++) {
+			if (r[i].quarantined) continue;
 			if (!gXePlat->isDgfx) {
 				err = r[i].mem ? ggttMap(r[i].mem, r[i].ggtt, r[i].gt) : EINVAL;
 				if (err) break;

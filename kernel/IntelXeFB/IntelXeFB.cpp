@@ -28,6 +28,9 @@
 #include <sys/sysctl.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <IOKit/graphics/IODisplay.h>
+#include "IntelXeUma.h"
+#include "IntelXeBacklight.h"
 #include "IntelXeLink.h"
 #include "IntelXeEdid.h"
 #include "IntelXeEdidHpd.h"
@@ -334,7 +337,7 @@ struct NMXScanout {
 	// version 3: op 0 (map) may name the buffer's VRAM as DPA runs (IntelXe.kext "intelxeScanoutPin" v2: 4 KB aligned, in
 	// address order; one GGTT PTE per 4 KB page of each run) instead of one contiguous dpa
 	const struct NMXDpaRun *runs;
-	unsigned int nRuns, pad3;
+	unsigned int nRuns, memoryFlags; // formerly padding: bit 0 system DMA, bit 1 Tile4
 	// version 4: op 4 (query) also answers the time since the pipe's last start of vblank (ns; ~0 when its timestamps do
 	// not look live) and the frame length (ns), so that NMXAccel knows when a frame it is about to show was due
 	// (dispboost, docs/design/DESIGN-display-boost.md)
@@ -367,9 +370,109 @@ IOPMPowerState kPowerStates[3] = {
 
 class IntelXeFramebufferPipe;   // the second display pipe's framebuffer (below)
 
+// IODisplay discovers handlers attached to the framebuffer. The native
+// brightness key is longer than the four-character connection selector.
+class IntelXePanelParameters : public IODisplayParameterHandler {
+	OSDeclareDefaultStructors(IntelXePanelParameters)
+public:
+	IOFramebuffer *fb = nullptr;
+	IOLock *lock = nullptr;
+	bool init(OSDictionary *dict = nullptr) override {
+		if (!IODisplayParameterHandler::init(dict)) return false;
+		lock = IOLockAlloc();
+		return lock != nullptr;
+	}
+	void free() override {
+		if (lock) IOLockFree(lock);
+		IODisplayParameterHandler::free();
+	}
+	void detachFb() {
+		IOLockLock(lock);
+		fb = nullptr;
+		IOLockUnlock(lock);
+	}
+	bool setDisplay(IODisplay *display) override {
+		if (!display) return true;
+		uintptr_t value = 0;
+		IOLockLock(lock);
+		bool got = fb && fb->getAttributeForConnection(0, 'bklt', &value) == kIOReturnSuccess;
+		IOLockUnlock(lock);
+		if (!got) return false;
+		OSObject *old = display->copyProperty(kIODisplayParametersKey);
+		auto *dict = OSDynamicCast(OSDictionary, old);
+		auto *params = dict ? OSDictionary::withDictionary(dict) : OSDictionary::withCapacity(1);
+		OSSafeReleaseNULL(old);
+		const OSSymbol *key = OSSymbol::withCString(kIODisplayBrightnessKey);
+		bool ok = params && key && IODisplay::addParameter(params, key, 0, 1024) &&
+		          IODisplay::setParameter(params, key, (SInt32)value);
+		if (ok) display->setProperty(kIODisplayParametersKey, params);
+		OSSafeReleaseNULL(key);
+		OSSafeReleaseNULL(params);
+		return ok;
+	}
+	bool doIntegerSet(OSDictionary *, const OSSymbol *name, UInt32 value) override {
+		IOLockLock(lock);
+		bool ok = fb && name && name->isEqualTo(kIODisplayBrightnessKey) &&
+		       fb->setAttributeForConnection(0, 'bklt', value) == kIOReturnSuccess;
+		IOLockUnlock(lock);
+		return ok;
+	}
+	bool doDataSet(const OSSymbol *, OSData *) override { return false; }
+	bool doUpdate() override { return true; }
+};
+OSDefineMetaClassAndStructors(IntelXePanelParameters, IODisplayParameterHandler)
+
 class IntelXeFramebuffer : public IOFramebuffer {
 	OSDeclareDefaultStructors(IntelXeFramebuffer)
 	IOPCIDevice *fPCI = nullptr;
+	bool fUma = false;
+	IOBufferMemoryDescriptor *fUmaCur = nullptr, *fUmaHome = nullptr;
+	IntelXePanelParameters *fParameters = nullptr;
+	intelxebl::Panel fPanel;
+	uint32_t fBrightness = 0;
+	bool panelTransfer(bool probe, uint32_t raw) {
+		if (!fAux || !fUma || !fRegs) return false;
+		const uint32_t ctl = rd(fAux);
+		if (ctl == ~0u) return false;
+		if (!(ctl & AUX_POWER_REQUEST)) { wr(fAux, ctl | AUX_POWER_REQUEST); IODelay(1200); }
+		auto aux = [this](uint32_t a, uint8_t *b, uint32_t n, bool w) { return !dpcdAt(fAux, a, b, n, w); };
+		bool ok = probe ? fPanel.probe(aux, intelxebl::peakNits(fEdid, fEdidLen)) : fPanel.write(aux, raw);
+		if (!(ctl & AUX_POWER_REQUEST)) wr(fAux, rd(fAux) & ~AUX_POWER_REQUEST);
+		return ok;
+	}
+	void panelInit() {
+		if (!fDispLock || !panelTransfer(true, 0)) return;
+		fBrightness = intelxebl::slider(fPanel.raw, fPanel.maximum);
+		fParameters = new IntelXePanelParameters;
+		if (fParameters) {
+			fParameters->fb = this;
+			if (!fParameters->init() || !fParameters->attach(this)) OSSafeReleaseNULL(fParameters);
+		}
+	}
+	void panelStop() {
+		if (!fParameters) return;
+		fParameters->detachFb();
+		fParameters->detach(this);
+		OSSafeReleaseNULL(fParameters);
+	}
+	bool systemMap(IOBufferMemoryDescriptor *mem = nullptr, uint32_t at = 0, bool install = false) {
+		return fIntelXe && fIntelXe->callPlatformFunction("intelxeDisplaySystem", false, mem,
+		       (void *)(uintptr_t)at, install ? this : nullptr, nullptr) == kIOReturnSuccess;
+	}
+	bool systemAlloc(uint32_t at, uint32_t bytes, IOBufferMemoryDescriptor *&mem, IOMemoryMap *&map) {
+		mem = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, bytes, 4096);
+		if (!mem) return false;
+		bzero(mem->getBytesNoCopy(), bytes);
+		if (!systemMap(mem, at, true)) { OSSafeReleaseNULL(mem); return false; }
+		map = mem->map(kIOMapWriteCombineCache);
+		if (map) return true;
+		systemFree(mem, at);
+		return false;
+	}
+	void systemFree(IOBufferMemoryDescriptor *&mem, uint32_t at) {
+		if (mem && systemMap(mem, at)) OSSafeReleaseNULL(mem);
+	}
+
 	IOMemoryMap *fMMIO = nullptr;
 	IOMemoryMap *fSurfMap = nullptr;
 	// the HiDPI home surface (kHomeGgtt): in use while a mode larger than the panel is set
@@ -399,6 +502,8 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	// queues fHpdCall; hpdWork does what intel_dp_hpd_pulse does for the panel's port (long: detect + link check,
 	// short: the sink's IRQ_HPD vectors + link check), off every interrupt and VBL thread. Polling (pollHpd from the VBL
 	// thread) only without the display interrupt or for a pin masked after a storm.
+	bool fSdeSaved = false;
+	uint32_t fSdeImrBoot = 0, fSdeIerBoot = 0;
 	volatile UInt32 fHpdLong = 0, fHpdShort = 0;   // SDE pin bits with a pulse not yet handled
 	thread_call_t fHpdCall = nullptr, fHpdReenableCall = nullptr;
 	IOSimpleLock *fHpdImrLock = nullptr;           // SDEIMR read-modify-write (interrupt thread vs. re-enable)
@@ -519,7 +624,13 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	}
 	void ggttRelease() {
 		const OSSymbol *sym = OSSymbol::withCString("intelxeGgttFree");
-		for (int i = 0; i < fNumGgttHeld; i++) if (fIntelXe && sym) (void)fIntelXe->callPlatformFunction(sym, false, (void *)(uintptr_t)fGgttHeld[i], nullptr, nullptr, nullptr);
+		bool keepSlots = false;
+		if (fUma) for (const auto &slot : fSlot) if (slot.used) keepSlots = true;
+		for (int i = 0; i < fNumGgttHeld; i++) if (fIntelXe && sym) {
+			const uint32_t g = fGgttHeld[i];
+			if ((g == kCurGgtt && fUmaCur) || (g == kHomeGgtt && fUmaHome) || (g == kSlotGgtt && keepSlots)) continue;
+			(void)fIntelXe->callPlatformFunction(sym, false, (void *)(uintptr_t)g, nullptr, nullptr, nullptr);
+		}
 		if (sym) sym->release();
 		fNumGgttHeld = 0;
 	}
@@ -629,6 +740,11 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	// Serializes display-register changes: blank, mode changes and the debug.intelxefb_link actions (fb/IntelXeLink.cpp),
 	// which take the pipe down for up to ~2 s and restore the plane as blank() last asked.
 	IOLock *fDispLock = nullptr;
+	// A forced unmap may still be sleeping during stop.
+	void free() override {
+		if (fDispLock) IOLockFree(fDispLock);
+		IOFramebuffer::free();
+	}
 	void dispLock() { if (fDispLock) IOLockLock(fDispLock); }
 	void dispUnlock() { if (fDispLock) IOLockUnlock(fDispLock); }
 	// Stage 4: the pipe gamma table NMXAccel last loaded (kept so it can be put back after the display wakes or the
@@ -641,13 +757,13 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	// Stage 3 scan-out slots (NMXScanout) and the one flip in flight, completed by vblFire. fFlipLock guards fPend only:
 	// vblFire must not wait for fDispLock, which a link retrain holds for seconds.
 	// runs/nRuns: the buffer's VRAM as DPA runs (a copy, for the PTE rewrite after sleep); nRuns 0: contiguous at dpa
-	struct Slot { bool used; uint32_t gen, w, h, pitch; uint64_t dpa, size; IOMemoryMap *cpu; NMXDpaRun *runs; uint32_t nRuns; };
+	struct Slot { bool used, tile4, quarantined; uint32_t gen, w, h, pitch; uint64_t dpa, size; IOMemoryMap *cpu; NMXDpaRun *runs; uint32_t nRuns; };
 	// one PTE per 4 KB page of a slot: contiguous from dpa, or through each run in order
 	void slotPtes(const Slot &sl, uint32_t g) {
-		if (!sl.nRuns) { for (uint64_t off = 0; off < sl.size; off += 0x1000) pteW(g + (uint32_t)off, (sl.dpa + off) | fPteFlags); return; }
+		if (!sl.nRuns) { for (uint64_t off = 0; off < sl.size; off += 0x1000) pteW(g + (uint32_t)off, intelxeuma::displayPte(fUma, sl.dpa + off, fPteFlags)); return; }
 		uint64_t at = 0;
 		for (uint32_t k = 0; k < sl.nRuns && at < sl.size; k++)
-			for (uint64_t off = 0; off < sl.runs[k].len && at < sl.size; off += 0x1000, at += 0x1000) pteW(g + (uint32_t)at, (sl.runs[k].dpa + off) | fPteFlags);
+			for (uint64_t off = 0; off < sl.runs[k].len && at < sl.size; off += 0x1000, at += 0x1000) pteW(g + (uint32_t)at, intelxeuma::displayPte(fUma, sl.runs[k].dpa + off, fPteFlags));
 	}
 	Slot fSlot[kSlots] = {};
 	uint32_t fSlotGen = 0, fSlotNext = 0;
@@ -840,14 +956,23 @@ private:
 	}
 	// The home surface: the firmware's, or the HiDPI buffer while a mode larger than the panel is set
 	uint32_t homeGgtt() const { return fHomeBig ? kHomeGgtt : fSurf; }
-	IOPhysicalAddress homePhys() const { return fHomeBig ? fBarBase + (IOPhysicalAddress)fHomeDpa : fSurfPhys; }
+	IOPhysicalAddress homePhys() const { return fHomeBig ? (fUma ? 0 : fBarBase + (IOPhysicalAddress)fHomeDpa) : fSurfPhys; }
 	IOMemoryMap *homeMap() const { return fHomeBig ? fHomeMap : fSurfMap; }
 	bool homeBigAlloc();
 	void homeBigFree();
 	void publishScalerInfo();
-	// Plane back to the home surface (dispLock held). A no-op when it is already there.
+	// Change tiling and stride together before the surface write arms the update.
+	void planeLayout(bool tile4) {
+		if (!fUma) return;
+		uint32_t ctl = rd(PLANE_CTL(fPipe));
+		uint32_t next = intelxeuma::control(ctl, tile4);
+		if (next == ctl) return;
+		wr(PLANE_STRIDE(fPipe), intelxeuma::stride(fModeRB, tile4));
+		wr(PLANE_CTL(fPipe), next);
+	}
 	void homeLocked() {
 		if (fPipe < 0 || surfArmed() == homeGgtt()) return;
+		planeLayout(false);
 		wr(PLANE_SURF(fPipe), homeGgtt() | (rd(PLANE_SURF(fPipe)) & 0xFFFu));
 		push(3);
 		abortPend();
@@ -855,15 +980,21 @@ private:
 	int slotOf(uint32_t ggtt, uint32_t gen) const {
 		if (ggtt < kSlotGgtt) return -1;
 		uint32_t i = (ggtt - kSlotGgtt) / kSlotSpan;
-		return (i < (uint32_t)kSlots && ggtt == kSlotGgtt + i * kSlotSpan && fSlot[i].used && fSlot[i].gen == gen) ? (int)i : -1;
+		return (i < (uint32_t)kSlots && ggtt == kSlotGgtt + i * kSlotSpan && fSlot[i].used && !fSlot[i].quarantined && fSlot[i].gen == gen) ? (int)i : -1;
 	}
-	void slotClearLocked(int i) {
+	bool slotClearLocked(int i) {
 		Slot &sl = fSlot[i];
 		const uint32_t g = kSlotGgtt + (uint32_t)i * kSlotSpan;
 		for (uint64_t off = 0; off < sl.size; off += 0x1000) pteW(g + (uint32_t)off, 0);
+		if (fUma && !systemMap()) {
+			sl.quarantined = true;
+			sl.gen = 0;
+			return false;
+		}
 		OSSafeReleaseNULL(sl.cpu);
 		if (sl.runs) IOFree(sl.runs, sl.nRuns * sizeof(NMXDpaRun));
 		sl = {};
+		return true;
 	}
 	IOReturn scanout(NMXScanout *r);
 	// Caller holds dispLock. PREC_PAL_INDEX is set to 0 first and then with auto-increment, as Linux does (the hardware
@@ -904,13 +1035,14 @@ private:
 		wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
 		push(5);
 		fBlanked = off;
+		if (fPanel.maximum && fPanel.active && !fSysSuspended) panelTransfer(false, off ? 0 : fPanel.raw);
 		cursorRefresh();   // hidden while asleep
 		if (!off && fGammaOn) loadGammaLocked();   // the table must still be there after the display wakes
 		dispUnlock();
 		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
 		// Linux's crtc disable does; the wake is a full modeset at the same mode (dpmsWake). Off by default until tested.
-		if (off && gDpms && fAux) {
+		if (!fUma && off && gDpms && fAux) {
 			int r = linkAction(IntelXeLink::kPowerDown);
 			fDpmsDown = r == 0;
 			FBLOG("dpms: output %s (%d)", r ? "NOT powered down" : "powered down", r);
@@ -971,12 +1103,16 @@ private:
 	// vblank (skl_program_plane_noarm/_arm). The surface is cleared so the old layout does not flash stretched.
 	void programMode(uint32_t w, uint32_t h) {
 		int p = fPipe;
-		uint32_t rb = (w * 4 + 63) & ~63u;
+		const uint32_t rb = fUma && w == fWidth && h == fHeight ? fRowBytes : (w * 4 + 63) & ~63u;
 		// a mode the firmware's surface cannot hold uses the HiDPI buffer (setDisplayMode allocated it, at most kHomeMax)
 		const bool big = (uint64_t)rb * h > (uint64_t)fRowBytes * fHeight;
-		if (big && (!fHomeBo || (uint64_t)rb * h > kHomeMax)) { FBLOG("mode %ux%u: no HiDPI home surface, not programmed", w, h); return; }
+		if (big && ((!fHomeBo && !fUmaHome) || (uint64_t)rb * h > kHomeMax)) { FBLOG("mode %ux%u: no HiDPI home surface, not programmed", w, h); return; }
+		IOMemoryMap *hm = big ? fHomeMap : fSurfMap;
+		if (!hm || hm->getLength() < (size_t)rb * h) return;
 		fHomeBig = big;
-		if (IOMemoryMap *hm = homeMap()) { bzero((void *)hm->getVirtualAddress(), (size_t)rb * h); __asm__ __volatile__("sfence" ::: "memory"); l2Flush(); }
+		bzero((void *)hm->getVirtualAddress(), (size_t)rb * h);
+		__asm__ __volatile__("sfence" ::: "memory");
+		l2Flush();
 		wr(PLANE_STRIDE(p), rb / 64);
 		wr(PLANE_POS(p), 0);
 		wr(PLANE_SIZE(p), (h - 1) << 16 | (w - 1));
@@ -995,7 +1131,7 @@ private:
 			wr(PS_WIN_SZ(p), fWidth << 16 | fHeight);
 			break;
 		case intelxescale::kArm:
-			wr(PLANE_CTL(p), rd(PLANE_CTL(p)));
+			wr(PLANE_CTL(p), fUma ? intelxeuma::control(rd(PLANE_CTL(p)), false) : rd(PLANE_CTL(p)));
 			// home: a stage 3 slot holds a frame of the old size (NMXAccel's next flip to one is refused on the size)
 			wr(PLANE_SURF(p), homeGgtt() | (rd(PLANE_SURF(p)) & 0xFFFu));
 			break;
@@ -1016,6 +1152,7 @@ private:
 	// interrupt path (hpdWork) does. When the panel's own port goes away and comes back, its link is gone: retrain it on
 	// a thread call (about 150 ms, the sink's long-pulse case in intel_dp_detect / intel_dp_retrain_link).
 	void pollHpd() {
+		if (fUma) return;
 		uint32_t live = rd(SDEISR) & kHpdPins;
 		if (live == fHpd) return;
 		FBLOG("hotplug: live ports 0x%08x -> 0x%08x (polled)", fHpd, live);
@@ -1117,6 +1254,7 @@ public:
 	}
 	int currentMode() const { return (int)fMode; }
 	bool poke(uint32_t off, uint32_t v) {
+		if (fUma) return false;
 		if (!fRegs || (off & 3) || off < 0x40000 || off >= 0x200000) return false;
 		wr(off, v);
 		FBLOG("poke 0x%x = 0x%08x", off, v);
@@ -1128,6 +1266,7 @@ public:
 		return ((IntelXeFramebuffer *)ctx)->dpcd(addr, buf, len, write);
 	}
 	int linkAction(int action) {
+		if (fUma) return ENOTSUP;
 		if (!fRegs || fPipe < 0) return -1;
 		if (!fAux) { FBLOG("link: no AUX channel answered at start (no EDID), nothing to train over"); return -1; }
 		dispLock();
@@ -1162,6 +1301,7 @@ public:
 	}
 	// bytes [off, off + len) of the surface at GGTT `ggtt` into dst
 	bool readGgtt(uint32_t ggtt, uint64_t off, uint64_t len, uint8_t *dst) {
+		if (fUma && ggtt != fSurf) return false; // DMA addresses are never BAR offsets
 		if (!fRegs || !len) return false;
 		const uint64_t p0 = off & ~0xFFFull, p1 = (off + len + 0xFFF) & ~0xFFFull, n = p1 - p0;
 		uint8_t *tmp = (uint8_t *)IOMallocZero((size_t)n);
@@ -1255,6 +1395,11 @@ public:
 	bool fCrumbRead = false;
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
 		if (aperture != kIOFBSystemAperture) return nullptr;
+		if (fUma && fHomeBig && fUmaHome) {
+			// IOFramebuffer declares IODeviceMemory but uses the IOMemoryDescriptor interface.
+			fUmaHome->retain();
+			return reinterpret_cast<IODeviceMemory *>(fUmaHome);
+		}
 		return IODeviceMemory::withRange(homePhys(), (IOPhysicalLength)fModeRB * fModeH);   // never past the home surface
 	}
 	IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
@@ -1280,12 +1425,13 @@ public:
 		// an EDID size of another aspect (1280x1024 on 16:9) fills the panel: say so, as Apple's drivers do
 		if (mode >= 1 && mode <= fNumModes && fModes[mode - 1].stretched) info->flags |= kDisplayModeStretchedFlag;
 		if (const Prog *pm = progFind(mode))
-			if (pm->t.horizontalScaled && pm->t.horizontalScaled != pm->t.horizontalActive) info->flags |= kDisplayModeAcceleratorBackedFlag;
+			if (!fUma && pm->t.horizontalScaled && pm->t.horizontalScaled != pm->t.horizontalActive) info->flags |= kDisplayModeAcceleratorBackedFlag;
 		if (gpuScaledMode(mode)) info->flags |= kDisplayModeAcceleratorBackedFlag;   // issue #10: WindowServer scales it
 		return kIOReturnSuccess;
 	}
 	// a driver mode WindowServer scales on the GPU (intelxefb_gpuscale=1, IntelXeFBScale.h): the plane runs the panel's size
 	bool gpuScaledMode(IODisplayModeID mode) const {
+		if (fUma) return false;
 		if (mode < 1 || mode > fNumModes) return false;
 		const intelxeedid::DriverMode &d = fModes[mode - 1];
 		return intelxescale::gpuScaled(gGpuScale, d.w, d.h, fWidth, fHeight, d.stretched);
@@ -1297,7 +1443,8 @@ public:
 		uint32_t w, h, vt0, ext0; uint64_t pc0;
 		if (!modeLookup(mode, &w, &h, &vt0, &pc0, &ext0) || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
 		bzero(pi, sizeof(*pi));
-		pi->bytesPerRow = (w * 4 + 63) & ~63u; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
+		pi->bytesPerRow = fUma && w == fWidth && h == fHeight ? fRowBytes : (w * 4 + 63) & ~63u;
+		pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
 		pi->componentCount = 3; pi->bitsPerComponent = 8;
 		pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
 		strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
@@ -1338,11 +1485,12 @@ public:
 	IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
 		uint32_t w, h, vt, ext; uint64_t pclk;
 		if (depth != 0 || !modeLookup(mode, &w, &h, &vt, &pclk, &ext)) return kIOReturnUnsupported;
+		if (fUma && (vt != fVT || pclk != fPclk || ext)) return kIOReturnUnsupportedMode;
 		if (mode == fMode) return kIOReturnSuccess;
 		// the cursor's coordinates come in the reported size (a HiDPI mode's scaled size); the plane runs the panel's
 		const uint32_t spaceW = w, spaceH = h;
 		{   // accelerator backed (a CoreDisplay HiDPI timing, or a GPU-scaled driver mode): WindowServer scales on the GPU
-			const intelxescale::PlaneSize ps = intelxescale::planeSize(progFind(mode) != nullptr, gpuScaledMode(mode), w, h, fWidth, fHeight);
+			const intelxescale::PlaneSize ps = intelxescale::planeSize(!fUma && progFind(mode) != nullptr, gpuScaledMode(mode), w, h, fWidth, fHeight);
 			w = ps.w; h = ps.h;
 		}
 		const uint64_t need = (uint64_t)((w * 4 + 63) & ~63u) * h;
@@ -1633,6 +1781,15 @@ public:
 		return IOFramebuffer::getAttribute(attribute, value);
 	}
 	IOReturn setAttributeForConnection(IOIndex idx, IOSelect attribute, uintptr_t value) override {
+		if (attribute == 'bklt' && fPanel.maximum && !idx) {
+			if (value > 1024) return kIOReturnBadArgument;
+			dispLock();
+			uint32_t raw = intelxebl::level((uint32_t)value, fPanel.maximum);
+			bool ok = fBlanked || fSysSuspended || panelTransfer(false, raw);
+			if (ok) { fPanel.active = true; fPanel.raw = raw; fBrightness = (uint32_t)value; }
+			dispUnlock();
+			return ok ? kIOReturnSuccess : kIOReturnIOError;
+		}
 		switch (attribute) {
 		case kConnectionPower: case kConnectionColorModesSupported: case kConnectionColorDepthsSupported:
 		case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported: case kConnectionColorMode:
@@ -1655,8 +1812,12 @@ public:
 		if (attr == kConnectionSupportsHLDDCSense) return fEdidLen ? kIOReturnSuccess : kIOReturnUnsupported;
 		if (!value) return kIOReturnBadArgument;
 		switch (attr) {
+		case 'bklt':
+			if (!fPanel.maximum) return kIOReturnUnsupported;
+			dispLock(); *value = fBrightness; dispUnlock();
+			return kIOReturnSuccess;
 		case kConnectionEnable: case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;
-		case kConnectionFlags: *value = 0; return kIOReturnSuccess;   // an external monitor, not a built-in panel
+		case kConnectionFlags: *value = fUma ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;
 		case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
 		case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
 			*value = 0x00000002; return kIOReturnSuccess;
@@ -1686,12 +1847,17 @@ public:
 		if (fn && fn->isEqualTo("nvScanoutInfo")) {
 			NVRMVramRequest *r = (NVRMVramRequest *)p1;
 			if (!r || r->version != 2) return kIOReturnBadArgument;
+			dispLock();
+			if (fStopping || fSysSuspended || fPipe < 0 || !fRegs) { dispUnlock(); return kIOReturnNotReady; }
 			IOMemoryMap *hm = homeMap();
-			if (!hm) return kIOReturnNotReady;
+			const uint32_t w = fModeW, h = fModeH, rb = fModeRB;
+			const auto phys = homePhys();
+			if (!hm || !rb || !h || (uint64_t)rb * h > hm->getLength()) { dispUnlock(); return kIOReturnNotReady; }
 			fScanouts++;   // asked once per copied frame
 			r->kva = (void *)hm->getVirtualAddress();
-			r->phys = homePhys(); r->actualSize = (unsigned long long)fModeRB * fModeH;
-			r->width = fModeW; r->height = fModeH; r->pitch = fModeRB;
+			r->phys = phys; r->actualSize = (unsigned long long)hm->getLength();
+			r->width = w; r->height = h; r->pitch = rb;
+			dispUnlock();
 			return kIOReturnSuccess;
 		}
 		// nullmoth's "VRAM" for WindowServer's surfaces (NVVidMemory::allocPhysical). Nothing on the B580 reads these:
@@ -1997,22 +2163,25 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_pipeb, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 // which is Linux's skl_plane_update_arm minus the registers that do not change.
 IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 {
-	if (!fRegs || fPipe < 0 || !fFlipLock || fStopping) return kIOReturnNotReady;
-	if (fSysSuspended && (r->op == 2 || r->op == 3)) { r->immediate = 1; return kIOReturnSuccess; }   // asleep: nothing to wait for
+	if (!fRegs || fPipe < 0 || !fFlipLock || (fStopping && r->op != 1)) return kIOReturnNotReady;
 	r->immediate = 0;
 	switch (r->op) {
 	case 0: {   // map
 		const uint64_t need = (uint64_t)r->pitch * r->height;
 		// linear surfaces: 64-byte stride units, 4 KB-aligned base (tgl_plane_min_alignment for linear on Xe2)
 		const bool runs = r->version >= 3 && r->runs && r->nRuns;
+		const bool tile4 = fUma && runs && (r->memoryFlags & 2);
 		if (!r->width || !r->height || (r->pitch & 63) || r->pitch < r->width * 4 || r->size < need || r->size > kSlotSpan ||
-		    (!runs && (r->dpa & 0xFFF)) || (runs && r->nRuns > 4096))
+		    (!runs && (r->dpa & 0xFFF)) || (runs && r->nRuns > (fUma ? 16384u : 4096u)) ||
+		    (fUma && (!runs || (r->memoryFlags & ~2u) != 1 ||
+		              !intelxeuma::fits(tile4, r->width, r->height, r->pitch, r->size))))
 			return kIOReturnBadArgument;
 		NMXDpaRun *copy = nullptr;
 		if (runs) {   // validate and keep a copy: 4 KB aligned runs that cover the buffer
 			uint64_t total = 0;
 			for (uint32_t k = 0; k < r->nRuns; k++) {
 				if ((r->runs[k].dpa & 0xFFF) || (r->runs[k].len & 0xFFF) || !r->runs[k].len) return kIOReturnBadArgument;
+				if (fUma && !intelxeuma::dmaRange(r->runs[k].dpa, r->runs[k].len)) return kIOReturnBadArgument;
 				total += r->runs[k].len;
 			}
 			if (total < ((r->size + 0xFFF) & ~0xFFFull)) return kIOReturnBadArgument;
@@ -2022,6 +2191,12 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		}
 		if (!fSlotsOk) { if (copy) IOFree(copy, r->nRuns * sizeof(NMXDpaRun)); return kIOReturnNoResources; }   // the slot window belongs to someone else: frames are copied
 		dispLock();
+		if (fStopping || (fUma && fSysSuspended)) {
+			const IOReturn error = fStopping ? kIOReturnNotReady : kIOReturnBusy;
+			dispUnlock();
+			if (copy) IOFree(copy, r->nRuns * sizeof(NMXDpaRun));
+			return error;
+		}
 		// next fit: a slot just unmapped is the last to be reused, so no translation the display may still hold for it
 		// meets a new buffer (xe invalidates only the GT's GGTT TLBs on a GGTT update, not the display's)
 		int i = -1;
@@ -2030,7 +2205,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 			const uint32_t c = (fSlotNext + k) % (uint32_t)kSlots;
 			const uint64_t g0 = kSlotGgtt + (uint64_t)c * kSlotSpan;
 			// never over the firmware's surface, nor over PTEs something else wrote (a free slot's first PTE is 0)
-			if (fSlot[c].used || (g0 < surfEnd && g0 + kSlotSpan > fSurf)) continue;
+			if (fSlot[c].used || fSlot[c].quarantined || (g0 < surfEnd && g0 + kSlotSpan > fSurf)) continue;
 			// the firmware leaves unused GGTT entries all ones (read on the B580, 2026-10-28): no real mapping looks so
 			// (with the window reserved in IntelXe.kext's allocator it is ours whatever a stale PTE says: after a warm reboot
 			// they hold the last boot's mappings, or firmware fill such as 0xfffffff3ffffffff)
@@ -2047,14 +2222,19 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		const uint32_t g = kSlotGgtt + (uint32_t)i * kSlotSpan;
 		const uint64_t size = (r->size + 0xFFF) & ~0xFFFull;
 		Slot &sl = fSlot[i];
-		sl.used = true; sl.gen = ++fSlotGen; sl.dpa = runs ? copy[0].dpa : r->dpa; sl.size = size; sl.w = r->width; sl.h = r->height; sl.pitch = r->pitch;
+		sl.used = true; sl.tile4 = tile4; sl.gen = ++fSlotGen; sl.dpa = runs ? copy[0].dpa : r->dpa; sl.size = size; sl.w = r->width; sl.h = r->height; sl.pitch = r->pitch;
 		sl.runs = copy; sl.nRuns = runs ? r->nRuns : 0;
 		if (sl.nRuns == 1) { IOFree(sl.runs, sizeof(NMXDpaRun)); sl.runs = nullptr; sl.nRuns = 0; }   // one run: contiguous
 		// the firmware surface's PTE bits: present, XE_GGTT_PTE_DM (local memory) and its PAT index
 		slotPtes(sl, g);
 		(void)pte(g + (uint32_t)(size - 0x1000));   // posting read: the PTEs are in before the plane can be armed with them
+		if (fUma && !systemMap()) {
+			if (!slotClearLocked(i)) r->ggtt = g; // caller must retain the pin
+			dispUnlock();
+			return kIOReturnIOError;
+		}
 		// the thumbnail's view (contiguous buffers inside the BAR2 window only; otherwise it shows the firmware surface)
-		if (!sl.nRuns && sl.dpa + size <= fBarLen)
+		if (!fUma && !sl.nRuns && sl.dpa + size <= fBarLen)
 			if (IODeviceMemory *m = IODeviceMemory::withRange(fBarBase + sl.dpa, (IOPhysicalLength)size)) { sl.cpu = m->map(kIOMapWriteCombineCache); m->release(); }
 		r->ggtt = g; r->gen = sl.gen;
 		const uint32_t nr = sl.nRuns ? sl.nRuns : 1;
@@ -2066,33 +2246,42 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 	}
 	case 1: {   // unmap
 		dispLock();
-		int i = slotOf(r->ggtt, r->gen);
-		if (i < 0) { dispUnlock(); return kIOReturnNotFound; }
-		bool busy = surfArmed() == r->ggtt || surfLive() == r->ggtt || pendOn(r->ggtt);
-		if (busy && !r->force) { dispUnlock(); return kIOReturnBusy; }
-		if (busy) {
-			// WindowServer went away (or the buffer is freed) while the plane shows it: home first, and the PTEs go only
-			// once the plane has left the slot. A stale frame until the next one beats scanning out freed VRAM.
-			homeLocked();
+		for (int t = 0; ; ++t) {
+			if (!fRegs || fPipe < 0 || !fFlipLock) { dispUnlock(); return kIOReturnNotReady; }
+			if (fUma && fSysSuspended) { dispUnlock(); return kIOReturnBusy; }
+			// A failed clear invalidates the generation, but is never proof of retirement.
+			const uint32_t index = (r->ggtt - kSlotGgtt) / kSlotSpan;
+			if (fUma && index < kSlots && fSlot[index].quarantined) { dispUnlock(); return kIOReturnBusy; }
+			int i = slotOf(r->ggtt, r->gen);
+			if (i < 0) { dispUnlock(); return kIOReturnNotFound; }
+			const bool live = surfLive() == r->ggtt;
+			if (!t && (live || surfArmed() == r->ggtt || pendOn(r->ggtt))) {
+				if (!r->force) { dispUnlock(); return kIOReturnBusy; }
+				homeLocked();
+			}
+			if (!live || t == 100) {
+				if (fUma && (live || surfArmed() == r->ggtt)) { dispUnlock(); return kIOReturnBusy; }
+				if (live) FBLOG("scan-out slot %d still live after 100 ms -- unmapped anyway", i);
+				const bool cleared = slotClearLocked(i);
+				dispUnlock();
+				return cleared ? kIOReturnSuccess : kIOReturnBusy;
+			}
 			dispUnlock();
-			for (int t = 0; t < 100 && surfLive() == r->ggtt; t++) IOSleep(1);
+			IOSleep(1);
 			dispLock();
-			i = slotOf(r->ggtt, r->gen);
-			if (i < 0) { dispUnlock(); return kIOReturnSuccess; }
-			if (surfLive() == r->ggtt) FBLOG("scan-out slot %d still live after 100 ms -- unmapped anyway", i);
 		}
-		slotClearLocked(i);
-		dispUnlock();
-		return kIOReturnSuccess;
 	}
 	case 2:     // flip
 	case 3: {   // home
 		dispLock();
+		if (fStopping) { dispUnlock(); return kIOReturnNotReady; }
+		if (fSysSuspended) { dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
 		uint32_t target = homeGgtt();
+		bool tile4 = false;
 		if (r->op == 2) {
 			int i = slotOf(r->ggtt, r->gen);
 			if (i < 0 || fSlot[i].w != fModeW || fSlot[i].h != fModeH || fSlot[i].pitch != fModeRB) { dispUnlock(); return kIOReturnNotFound; }
-			target = r->ggtt;
+			target = r->ggtt; tile4 = fSlot[i].tile4;
 		}
 		if (pendOn(0)) { dispUnlock(); return kIOReturnBusy; }   // NMXAccel keeps one flip in flight
 		if (r->op == 3 && surfArmed() == homeGgtt() && surfLive() == homeGgtt()) { dispUnlock(); r->immediate = 1; return kIOReturnSuccess; }
@@ -2116,6 +2305,7 @@ IOReturn IntelXeFramebuffer::scanout(NMXScanout *r)
 		}
 		// where the frame stands before the arm: the push below may end it at once, after which FRMTMSTMP is the new one
 		const uint32_t now0 = usNow(), since0 = now0 - rd(FRMTMSTMP(fPipe));
+		planeLayout(tile4);
 		wr(PLANE_SURF(fPipe), target | (rd(PLANE_SURF(fPipe)) & 0xFFFu));
 		// VRR: push right behind the arm, so the frame ends at the next decision line (at once when the panel is already
 		// waiting past its minimum frame length) and the flip latches there, then wake the timer just after it
@@ -2444,7 +2634,7 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 				wr(SHOTPLUG_CTL_DDI, v);
 				for (int i = 0; i < 2; i++) if ((ddiTrig & (1u << (16 + i))) && (v >> (4 * i)) & HPD_LONG) longs |= 1u << (16 + i);
 			}
-			if (tcTrig | ddiTrig) { fIrqHpd++; hpdIrq(tcTrig | ddiTrig, longs); }
+			if (!fUma && (tcTrig | ddiTrig)) { fIrqHpd++; hpdIrq(tcTrig | ddiTrig, longs); }
 		}
 	}
 	if (ctl & DE_MISC_IRQ) { const uint32_t v = rd(DE_MISC_IIR); if (v) wr(DE_MISC_IIR, v); }
@@ -2942,33 +3132,45 @@ bool IntelXeFramebuffer::irqRegister(bool on)
 		wr(DE_PIPE_IER(p), rd(DE_PIPE_IER(p)) | PIPE_VBLANK | PIPE_FIFO_UNDERRUN);
 		wr(DE_PIPE_IMR(p), rd(DE_PIPE_IMR(p)) & ~(PIPE_VBLANK | PIPE_FIFO_UNDERRUN));
 		uint32_t tc = 0;
-		uint32_t hctl = rd(SHOTPLUG_CTL_TC), dctl = rd(SHOTPLUG_CTL_DDI);
-		if (!fHpdEnSaved) {   // the firmware's choice of pins, kept for every later registration (the wakes)
-			fHpdEnTc = hctl & 0x8888u; fHpdEnDdi = dctl & 0x88u; fSouthChicken1Boot = rd(SOUTH_CHICKEN1); fHpdEnSaved = true;
-		} else {
-			if ((hctl & 0x8888u) != fHpdEnTc || (dctl & 0x88u) != fHpdEnDdi)
-				FBLOG("hotplug: detection enables TC 0x%04x DDI 0x%02x (firmware's TC 0x%04x DDI 0x%02x, cleared by system sleep): set "
-				      "again (mtp_ddi/tc_hpd_detection_setup)", hctl & 0x8888u, dctl & 0x88u, fHpdEnTc, fHpdEnDdi);
-			const uint32_t sc = rd(SOUTH_CHICKEN1);
-			if (sc != fSouthChicken1Boot) {   // HPD inversion lives here (mtp_hpd_invert): back to what the firmware had
-				FBLOG("hotplug: SOUTH_CHICKEN1 0x%08x, firmware's 0x%08x: put back", sc, fSouthChicken1Boot);
-				wr(SOUTH_CHICKEN1, fSouthChicken1Boot);
+		if (fUma) {
+			if (!fSdeSaved) {
+				fSdeImrBoot = rd(SDEIMR);
+				fSdeIerBoot = rd(SDEIER);
+				fSdeSaved = true;
 			}
+			wr(SDEIMR, ~0u);
+			wr(SDEIER, 0);
+			const uint32_t sde = rd(SDEIIR);
+			if (sde) wr(SDEIIR, sde);
+		} else {
+			uint32_t hctl = rd(SHOTPLUG_CTL_TC), dctl = rd(SHOTPLUG_CTL_DDI);
+			if (!fHpdEnSaved) {   // the firmware's choice of pins, kept for every later registration (the wakes)
+				fHpdEnTc = hctl & 0x8888u; fHpdEnDdi = dctl & 0x88u; fSouthChicken1Boot = rd(SOUTH_CHICKEN1); fHpdEnSaved = true;
+			} else {
+				if ((hctl & 0x8888u) != fHpdEnTc || (dctl & 0x88u) != fHpdEnDdi)
+					FBLOG("hotplug: detection enables TC 0x%04x DDI 0x%02x (firmware's TC 0x%04x DDI 0x%02x, cleared by system sleep): set "
+					      "again (mtp_ddi/tc_hpd_detection_setup)", hctl & 0x8888u, dctl & 0x88u, fHpdEnTc, fHpdEnDdi);
+				const uint32_t sc = rd(SOUTH_CHICKEN1);
+				if (sc != fSouthChicken1Boot) {   // HPD inversion lives here (mtp_hpd_invert): back to what the firmware had
+					FBLOG("hotplug: SOUTH_CHICKEN1 0x%08x, firmware's 0x%08x: put back", sc, fSouthChicken1Boot);
+					wr(SOUTH_CHICKEN1, fSouthChicken1Boot);
+				}
+			}
+			hctl |= fHpdEnTc; dctl |= fHpdEnDdi;
+			for (int pin = 0; pin < 4; pin++) if (hctl & (0x8u << (4 * pin))) tc |= 1u << (24 + pin);   // TC1-4 detection enabled
+			// mtp_hpd_irq_setup: the 250 us HPD filter (the firmware leaves a longer one, which can swallow a short pulse),
+			// then the detection enables (writing the sticky pulse status back clears it) and SDEIIR cleared before the
+			// pins are unmasked
+			if (fShpdFilterBoot == ~0u) fShpdFilterBoot = rd(SHPD_FILTER_CNT);
+			wr(SHPD_FILTER_CNT, SHPD_FILTER_CNT_250);
+			wr(SHOTPLUG_CTL_TC, hctl);
+			wr(SHOTPLUG_CTL_DDI, dctl);
+			wr(SDEIIR, rd(SDEIIR) & (tc | SDE_DDI_HOTPLUG_MASK));
+			wr(SDEIER, rd(SDEIER) | tc);
+			if (fHpdImrLock) IOSimpleLockLock(fHpdImrLock);
+			wr(SDEIMR, rd(SDEIMR) & ~(tc & ~fHpdStormMask));
+			if (fHpdImrLock) IOSimpleLockUnlock(fHpdImrLock);
 		}
-		hctl |= fHpdEnTc; dctl |= fHpdEnDdi;
-		for (int pin = 0; pin < 4; pin++) if (hctl & (0x8u << (4 * pin))) tc |= 1u << (24 + pin);   // TC1-4 detection enabled
-		// mtp_hpd_irq_setup: the 250 us HPD filter (the firmware leaves a longer one, which can swallow a short pulse),
-		// then the detection enables (writing the sticky pulse status back clears it) and SDEIIR cleared before the
-		// pins are unmasked
-		if (fShpdFilterBoot == ~0u) fShpdFilterBoot = rd(SHPD_FILTER_CNT);
-		wr(SHPD_FILTER_CNT, SHPD_FILTER_CNT_250);
-		wr(SHOTPLUG_CTL_TC, hctl);
-		wr(SHOTPLUG_CTL_DDI, dctl);
-		wr(SDEIIR, rd(SDEIIR) & (tc | SDE_DDI_HOTPLUG_MASK));
-		wr(SDEIER, rd(SDEIER) | tc);
-		if (fHpdImrLock) IOSimpleLockLock(fHpdImrLock);
-		wr(SDEIMR, rd(SDEIMR) & ~(tc & ~fHpdStormMask));
-		if (fHpdImrLock) IOSimpleLockUnlock(fHpdImrLock);
 		fIrqVblLast = fIrqVbl; fIrqMiss = 0;
 		fIrqOn = true;
 		wr(GEN11_DISPLAY_INT_CTL, DISPLAY_IRQ_ENABLE);
@@ -2980,8 +3182,12 @@ bool IntelXeFramebuffer::irqRegister(bool on)
 	wr(GEN11_DISPLAY_INT_CTL, 0);
 	wr(DE_PIPE_IMR(p), rd(DE_PIPE_IMR(p)) | PIPE_FIFO_UNDERRUN);   // as the firmware left it: vblank unmasked, nothing enabled
 	wr(DE_PIPE_IER(p), rd(DE_PIPE_IER(p)) & ~(PIPE_VBLANK | PIPE_FIFO_UNDERRUN));
-	wr(SDEIER, rd(SDEIER) & ~SDE_TC_HOTPLUG_MASK);
-	wr(SDEIMR, rd(SDEIMR) | SDE_TC_HOTPLUG_MASK);
+	if (fUma && fSdeSaved) {
+		wr(SDEIER, fSdeIerBoot);
+		wr(SDEIMR, fSdeImrBoot);
+	}
+	if (!fUma) wr(SDEIER, rd(SDEIER) & ~SDE_TC_HOTPLUG_MASK);
+	if (!fUma) wr(SDEIMR, rd(SDEIMR) | SDE_TC_HOTPLUG_MASK);
 	if (fIntelXe && sym) (void)fIntelXe->callPlatformFunction(sym, false, &r, nullptr, nullptr, nullptr);   // none in flight after this
 	if (sym) sym->release();
 	FBLOG("display irq: off (%u vblank, %u hotplug, %u underrun interrupts)", fIrqVbl, fIrqHpd, fIrqUnderruns);
@@ -3163,7 +3369,7 @@ bool IntelXeFramebuffer::cursorInit()
 {
 	if (!fCurAllowed || fPipe < 0 || !fRegs || !fBarLen) return false;
 	const int p = fPipe;
-	if (kCurDpa + kCurBytes > fBarLen) { FBLOG("cursor: VRAM 0x%llx is past the BAR2 window", kCurDpa); return false; }
+	if (!fUma && kCurDpa + kCurBytes > fBarLen) { FBLOG("cursor: VRAM 0x%llx is past the BAR2 window", kCurDpa); return false; }
 	if (rd(CURCNTR(p)) & 0x27) { FBLOG("cursor: CURCNTR 0x%08x already on (firmware?), not taken", rd(CURCNTR(p))); return false; }
 	for (uint32_t off = 0; off < kCurBytes; off += 0x1000) {
 		const uint64_t e = pte(kCurGgtt + off);
@@ -3178,12 +3384,13 @@ bool IntelXeFramebuffer::cursorInit()
 	fCurLock = IOSimpleLockAlloc();
 	fCurImgLock = IOLockAlloc();
 	fCurSrc = (uint32_t *)IOMalloc(kCurBytes);
-	const bool own = cursorBufferAlloc(&fCurDpa, &fCurBo, &fCurMap);
-	if (!own) {
+	const bool own = fUma ? systemAlloc(kCurGgtt, kCurBytes, fUmaCur, fCurMap) : cursorBufferAlloc(&fCurDpa, &fCurBo, &fCurMap);
+	if (!own && !fUma) {
 		fCurDpa = kCurDpa;
 		if (IODeviceMemory *m = IODeviceMemory::withRange(fBarBase + kCurDpa, kCurBytes)) { fCurMap = m->map(kIOMapWriteCombineCache); m->release(); }
 	}
 	if (!fCurLock || !fCurImgLock || !fCurSrc || !fCurMap) { FBLOG("cursor: no memory"); return false; }   // stop() frees what exists
+	if (fUma) { fCurDpa = 0; fCurReady = true; return true; }
 	bzero((void *)fCurMap->getVirtualAddress(), kCurBytes);
 	__asm__ __volatile__("sfence" ::: "memory");
 	l2Flush();
@@ -3225,7 +3432,7 @@ bool IntelXeFramebuffer::cursorBufferAlloc(uint64_t *dpa, void **cookie, IOMemor
 // (cursorRender points the GGTT window at fCurDpa once the new buffer holds the image).
 void IntelXeFramebuffer::cursorBufferUpgrade()
 {
-	if (fCurBo || fCurBoTries >= 3 || !fCurReady) return;
+	if (fUma || fCurBo || fCurBoTries >= 3 || !fCurReady) return;
 	fCurBoTries++;
 	uint64_t dpa = 0; void *cookie = nullptr; IOMemoryMap *map = nullptr;
 	if (!cursorBufferAlloc(&dpa, &cookie, &map)) return;
@@ -3237,6 +3444,7 @@ void IntelXeFramebuffer::cursorBufferUpgrade()
 
 void IntelXeFramebuffer::l2Flush()
 {
+	if (fUma) return;
 	IOService *b = intelxe();
 	const OSSymbol *sym = OSSymbol::withCString("intelxeL2Flush");
 	const IOReturn r = (b && sym) ? b->callPlatformFunction(sym, false, nullptr, nullptr, nullptr, nullptr) : kIOReturnUnsupported;
@@ -3294,6 +3502,12 @@ void IntelXeFramebuffer::cursorRender()
 	}
 	__asm__ __volatile__("sfence" ::: "memory");
 	fCurFnv = fnv; fCurRenders++;
+	if (fUma) {
+		for (uint32_t i = 0; i < kCurBytes / 4; i += 16)
+			__asm__ volatile("clflush (%0)" :: "r"(dst + i) : "memory");
+		__asm__ volatile("mfence" ::: "memory");
+		return;
+	}
 	l2Flush();   // the image is in VRAM, not only in the GPU's L2, before the cursor plane reads it
 	// the GGTT window follows the buffer (after a move to IntelXe.kext's display buffer; a no-op compare otherwise)
 	if ((pte(kCurGgtt) & kPteAddr) != fCurDpa) {
@@ -3384,6 +3598,10 @@ IOReturn IntelXeFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
 // (validateDetailedTiming) and enables VRR when such a timing is set (hwSetMode -> hwEnableVRR); this does the same.
 const char *IntelXeFramebuffer::progCheck(const IODetailedTimingInformationV2 &t) const
 {
+	if (fUma && (t.verticalActive + t.verticalBlanking != fVT || t.pixelClock != fPclk ||
+	             ((t.horizontalScaled || t.verticalScaled) &&
+	              (!fScaling || fHomeOwned != 1 || fWidth != 2880 || fHeight != 1920 ||
+	               t.horizontalScaled != 3072 || t.verticalScaled != 2048)))) return "fixed eDP timing";
 	if (t.horizontalActive != fWidth || t.verticalActive != fHeight) return "active size";
 	if (t.horizontalActive + t.horizontalBlanking != fHT) return "horizontal total";
 	// syncs: the firmware's stay on the pipe (nothing reprograms them); a timing that names others (DisplayID's
@@ -3431,7 +3649,7 @@ const char *IntelXeFramebuffer::progCheck(const IODetailedTimingInformationV2 &t
 void IntelXeFramebuffer::publishScalerInfo()
 {
 	fScalerPublished = false;
-	if (!gHidpi) { removeProperty(kIOFBScalerInfoKey); return; }   // opt-in: intelxefb-hidpi=1
+	if (!fUma && !gHidpi) { removeProperty(kIOFBScalerInfoKey); return; }   // opt-in: intelxefb-hidpi=1
 	if (!fScaling || fHomeOwned < 0 || !fCdclkKhz) { removeProperty(kIOFBScalerInfoKey); FBLOG("scaler: no HiDPI modes (scaling %d, home %d, cdclk %u)", (int)fScaling, fHomeOwned, fCdclkKhz); return; }
 	IODisplayScalerInformation si; bzero(&si, sizeof si);
 	si.scalerFeatures = kIOScaleCanDownSamplePixels;
@@ -3444,6 +3662,7 @@ void IntelXeFramebuffer::publishScalerInfo()
 // kHomeGgtt. Kept once allocated (the plane may still scan it until the next vblank after a mode change); freed at stop.
 bool IntelXeFramebuffer::homeBigAlloc()
 {
+	if (fUma) return fUmaHome ? fHomeMap != nullptr : (fHomeOwned == 1 && systemAlloc(kHomeGgtt, kHomeMax, fUmaHome, fHomeMap));
 	if (fHomeBo) return true;
 	if (fHomeOwned < 0) return false;
 	IOService *b = intelxe();
@@ -3470,6 +3689,7 @@ bool IntelXeFramebuffer::homeBigAlloc()
 // At stop, after the plane went back to the firmware's surface: GGTT window cleared, the buffer returned.
 void IntelXeFramebuffer::homeBigFree()
 {
+	if (fUma) { fHomeBig = false; OSSafeReleaseNULL(fHomeMap); systemFree(fUmaHome, kHomeGgtt); return; }
 	if (!fHomeBo) return;
 	fHomeBig = false;
 	for (uint32_t off = 0; off < kHomeMax; off += 0x1000) pteW(kHomeGgtt + off, 0);
@@ -3506,7 +3726,7 @@ IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCou
 		info.nominalWidth = scaled ? t->horizontalScaled : t->horizontalActive;
 		info.nominalHeight = scaled ? t->verticalScaled : t->verticalActive;
 		info.maxDepthIndex = 0;   // one depth: 32-bit direct (getPixelInformation)
-		if (scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive))
+		if (!fUma && scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive))
 			info.flags |= kDisplayModeAcceleratorBackedFlag;
 		info.refreshRate = (uint32_t)((t->pixelClock << 16) / ((uint64_t)(t->horizontalActive + t->horizontalBlanking) * vt));
 	}
@@ -3802,6 +4022,7 @@ static_assert(kNumCoreRegs <= 48, "core register table");
 
 void IntelXeFramebuffer::coreSaveRestore(bool restore)
 {
+	if (fUma) return;
 	if (fPipe < 0 || !fRegs) return;
 	for (int i = 0; i < kNumCoreRegs; i++) {
 		const uint32_t off = kCoreRegs[i].off + (kCoreRegs[i].pipe ? (uint32_t)fPipe * 0x1000u : 0u);
@@ -3867,10 +4088,11 @@ void IntelXeFramebuffer::rewritePtes()
 {
 	const uint64_t len = (uint64_t)fRowBytes * fHeight;
 	for (uint64_t off = 0; off < len; off += 0x1000) pteW(fSurf + (uint32_t)off, (fDpa + off) | fPteFlags);
-	for (int i = 0; i < kSlots; i++) if (fSlot[i].used) slotPtes(fSlot[i], kSlotGgtt + (uint32_t)i * kSlotSpan);
-	if (fCurReady) for (uint32_t off = 0; off < kCurBytes; off += 0x1000) pteW(kCurGgtt + off, (fCurDpa + off) | fPteFlags);
-	if (fHomeBo) for (uint32_t off = 0; off < kHomeMax; off += 0x1000) pteW(kHomeGgtt + off, (fHomeDpa + off) | fPteFlags);
+	for (int i = 0; i < kSlots; i++) if (fSlot[i].used && !fSlot[i].quarantined) slotPtes(fSlot[i], kSlotGgtt + (uint32_t)i * kSlotSpan);
+	if (!fUma && fCurReady) for (uint32_t off = 0; off < kCurBytes; off += 0x1000) pteW(kCurGgtt + off, (fCurDpa + off) | fPteFlags);
+	if (!fUma && fHomeBo) for (uint32_t off = 0; off < kHomeMax; off += 0x1000) pteW(kHomeGgtt + off, (fHomeDpa + off) | fPteFlags);
 	(void)pte(fSurf);
+	if (fUma && !systemMap()) FBLOG("eDP: resume GGTT invalidate failed");
 }
 
 // IntelXe.kext's power events: 1 will suspend (called before its own suspend, display still powered), 2 resumed (its
@@ -3883,6 +4105,17 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 		if (fPmGuardCall) thread_call_cancel(fPmGuardCall);   // a guard from the last resume must not act during this sleep
 		dispLock();
 		fSysSuspended = true;
+		// checkGop on wake must find a linear firmware plane, never a DMA
+		// slot or the home descriptor that gpuResume is about to remap.
+		if (fUma) {
+			const uint32_t w = fModeW, h = fModeH, rb = fModeRB;
+			const bool big = fHomeBig;
+			if (fHomeBig) programMode(fWidth, fHeight);
+			else homeLocked();
+			for (int i = 0; i < 50 && surfLive() != fSurf; ++i) IOSleep(1);
+			fModeW = w; fModeH = h; fModeRB = rb;
+			fHomeBig = big;
+		}
 		abortPend();
 		if (fVrrOn) vrrDisableLocked("system sleep");   // vrrWanted() keeps the wish for the wake
 		dispUnlock();
@@ -3895,6 +4128,7 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 			fPipeBWanted = true;
 			if (fPipeBLock) IOLockUnlock(fPipeBLock);
 		}
+		if (fUma) { pipeColorSave(); return; }
 		coreSaveRestore(false);
 		pipeColorSave();
 		const int s = linkAction(IntelXeLink::kSave);
@@ -3913,8 +4147,15 @@ void IntelXeFramebuffer::resumeDisplay()
 	if (fStopping || fPipe < 0) return;
 	fResumes++;
 	const bool coreLost = !(rd(0x46070) & (1u << 30));   // the CDCLK PLL is no longer locked: the display lost power
+	if (fUma) dispLock();
 	rewritePtes();
-	if (coreLost && fCoreSavedOk) coreSaveRestore(true);
+	if (fUma) dispUnlock();
+	if (fUma && (coreLost || !(rd(TRANSCONF(fPipe)) & kEnable))) {
+		FBLOG("resume: firmware did not restore eDP, leaving the link untouched");
+		fResumeFails++;
+		return;
+	}
+	if (!fUma && coreLost && fCoreSavedOk) coreSaveRestore(true);
 	// What D3cold left in the plane and pipe colour registers (the power wells are back, nothing has written them yet).
 	// Linux never meets this state: intel_display_driver_resume replays the whole atomic state, and every plane update
 	// writes PLANE_COLOR_CTL (icl_plane_update_noarm) and every colour commit GAMMA_MODE/PIPE_CSC_MODE (icl_color_commit_
@@ -3931,7 +4172,7 @@ void IntelXeFramebuffer::resumeDisplay()
 	dispLock();
 	planeNoarm(fPipe);
 	dispUnlock();
-	int r = linkAction(IntelXeLink::kRestore);
+	int r = fUma ? 0 : linkAction(IntelXeLink::kRestore);
 	if (r) { FBLOG("resume: restore modeset failed (%d), once more", r); IOSleep(200); r = linkAction(IntelXeLink::kRestore); }
 	if (r) fResumeFails++;
 	else fDpmsDown = false;                          // the restore modeset also brought a DPMS-off output back
@@ -3945,6 +4186,7 @@ void IntelXeFramebuffer::resumeDisplay()
 		fCurWm = false; fCurCtl = ~0u;
 	}
 	applyVrrLocked("resume");
+	if (fPanel.maximum && fPanel.active && !fBlanked) panelTransfer(false, fPanel.raw);
 	fSysSuspended = false;
 	dispUnlock();
 	cursorPark(false);
@@ -3973,6 +4215,7 @@ IOService *IntelXeFramebuffer::probe(IOService *provider, SInt32 *score)
 {
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return nullptr;
+	if (pci->configRead16(2) == 0x7d55 && !bootArg("-intelxefb_allow_mtl")) return nullptr;
 	if (bootArg("-intelxe_nofb") || bootArg("-intelxefb_off")) { FBLOG("off by boot-arg"); return nullptr; }
 	if (bootArg("-x")) { FBLOG("safe mode: not starting"); return nullptr; }
 	return IOFramebuffer::probe(provider, score);
@@ -4126,6 +4369,10 @@ bool IntelXeFramebuffer::adoptFirmwareMode(IOPhysicalAddress barBase, IOPhysical
 	for (int p = 0; p < 4; p++) {
 		uint32_t conf = rd(TRANSCONF(p)), ctl = rd(PLANE_CTL(p));
 		if (!(conf & kEnable) || !(ctl & kEnable)) continue;
+		if (fUma) {
+			const uint32_t ddi = rd(TRANS_DDI_FUNC_CTL(p));
+			if (!(ddi & kEnable) || ((ddi >> 27) & 15) != 1 || ((ddi >> 24) & 7) != 2) continue; // DDI A, DP SST
+		}
 		if (fmtOf(ctl) != 8) { FBLOG("pipe %c: plane format %u is not XRGB8888", 'A' + p, fmtOf(ctl)); return false; }
 		if (tileOf(ctl) != 0) { FBLOG("pipe %c: plane is tiled (%u)", 'A' + p, tileOf(ctl)); return false; }
 		uint32_t size = rd(PLANE_SIZE(p)), stride = rd(PLANE_STRIDE(p)) & 0xFFF;   // PLANE_STRIDE__MASK 11:0
@@ -4133,28 +4380,39 @@ bool IntelXeFramebuffer::adoptFirmwareMode(IOPhysicalAddress barBase, IOPhysical
 		fRowBytes = stride * 64;                     // linear planes count the stride in 64-byte units
 		fModeW = fWidth; fModeH = fHeight; fModeRB = fRowBytes; fCurSpaceW = fWidth; fCurSpaceH = fHeight;
 		fSurf = rd(PLANE_SURF(p)) & ~0xFFFu;         // GGTT address of the surface
-		if (fWidth < 320 || fHeight < 200 || fRowBytes < fWidth * 4) {
+		if ((!fUma && (fWidth < 320 || fHeight < 200)) || fRowBytes < fWidth * 4) {
 			FBLOG("pipe %c: plane %ux%u stride %u is not a usable surface", 'A' + p, fWidth, fHeight, fRowBytes); return false;
 		}
 		// the GOP surface must be one VRAM run inside the CPU-visible BAR2 window (PTE bit 1 = local memory on Xe2 dGPU,
 		// the GOP writes plain 0x3)
-		uint64_t len = (uint64_t)fRowBytes * fHeight, first = pte(fSurf);
-		if (!(first & 1)) { FBLOG("pipe %c: GGTT 0x%x is not mapped (pte 0x%llx)", 'A' + p, fSurf, first); return false; }
-		fDpa = first & kPteAddr;
-		for (uint64_t off = 0x1000; off < len; off += 0x1000) {
-			uint64_t e = pte(fSurf + (uint32_t)off);
-			if ((e & kPteAddr) != fDpa + off || !(e & 1)) {
-				FBLOG("pipe %c: surface not contiguous at +0x%llx (pte 0x%llx, expected 0x%llx)", 'A' + p, off, e, fDpa + off);
+		uint64_t len = (uint64_t)fRowBytes * fHeight;
+		if (fUma) {
+			auto read64 = [this](uint32_t reg) { return ((uint64_t)rd(reg + 4) << 32) | rd(reg); };
+			intelxeuma::Surface gop;
+			if (!fWidth || !fHeight || fHeight > 0xffff || (fRowBytes & 63) || rd(PLANE_OFFSET(p)) ||
+			    !intelxeuma::adopt(fSurf, rd(PLANE_SURFLIVE(p)), len, barBase, barLen, rd(0x108040),
+			                       read64(0x1082c0), read64(0x38880c), [this](uint32_t g) { return pte(g); }, gop) ||
+			    (rd(PLANE_SURF(p)) & ~4095u) != fSurf) return false;
+			fSurfPhys = gop.phys; fDpa = gop.dpa; fPteFlags = gop.flags;
+		} else {
+			uint64_t first = pte(fSurf);
+			if (!(first & 1)) { FBLOG("pipe %c: GGTT 0x%x is not mapped (pte 0x%llx)", 'A' + p, fSurf, first); return false; }
+			fDpa = first & kPteAddr;
+			for (uint64_t off = 0x1000; off < len; off += 0x1000) {
+				uint64_t e = pte(fSurf + (uint32_t)off);
+				if ((e & kPteAddr) != fDpa + off || !(e & 1)) {
+					FBLOG("pipe %c: surface not contiguous at +0x%llx (pte 0x%llx, expected 0x%llx)", 'A' + p, off, e, fDpa + off);
+					return false;
+				}
+			}
+			if (fDpa + len > barLen) {
+				FBLOG("pipe %c: surface at VRAM 0x%llx is past the %llu MiB BAR2 window", 'A' + p, fDpa, (unsigned long long)(barLen >> 20));
 				return false;
 			}
+			fSurfPhys = barBase + fDpa;
+			fPteFlags = first & ~kPteAddr;
 		}
-		if (fDpa + len > barLen) {
-			FBLOG("pipe %c: surface at VRAM 0x%llx is past the %llu MiB BAR2 window", 'A' + p, fDpa, (unsigned long long)(barLen >> 20));
-			return false;
-		}
-		fSurfPhys = barBase + fDpa;
 		fBarBase = barBase; fBarLen = barLen;
-		fPteFlags = first & ~kPteAddr;
 		fHT = (rd(HTOTAL(p)) >> 16) + 1; fVT = (rd(VTOTAL(p)) >> 16) + 1; fModeVT = fVT;
 		fHSS = (rd(HSYNC(p)) & 0xFFFF) + 1; fHSE = (rd(HSYNC(p)) >> 16) + 1;
 		fVSS = (rd(VSYNC(p)) & 0xFFFF) + 1; fVSE = (rd(VSYNC(p)) >> 16) + 1;
@@ -4168,7 +4426,7 @@ bool IntelXeFramebuffer::adoptFirmwareMode(IOPhysicalAddress barBase, IOPhysical
 		const uint32_t lm = rd(TRANS_LINK_M1(p)) & 0xFFFFFF, ln = rd(TRANS_LINK_N1(p)) & 0xFFFFFF;
 		const uint64_t exact = (vf >= 100000 && vf <= 2000000 && lm && ln && lm < 8 * ln) ? (uint64_t)vf * 1000 * lm / ln : 0;
 		const uint64_t exactMhz = exact ? exact * 1000 / ((uint64_t)fHT * fVT) : 0;   // refresh in milli-Hz
-		if (exactMhz >= 23000 && exactMhz <= 500000) {
+		if (exactMhz >= 23000 && exactMhz <= (fUma ? 250000 : 500000)) {
 			fPclk = exact;
 		} else {
 			// refresh: count vblanks for 250 ms; fall back to 60 Hz if the counter does not move
@@ -4184,6 +4442,10 @@ bool IntelXeFramebuffer::adoptFirmwareMode(IOPhysicalAddress barBase, IOPhysical
 			if (exact && exact > fPclk * 97 / 100 && exact < fPclk * 103 / 100) fPclk = exact;
 		}
 		fRefreshMilliHz = (uint32_t)(fPclk * 1000 / ((uint64_t)fHT * fVT));
+		if (fUma && (fRefreshMilliHz < 23000 || fRefreshMilliHz > 250000 || fHT <= fWidth || fVT <= fHeight)) {
+			FBLOG("eDP: unsupported firmware timing %ux%u at %u mHz", fHT, fVT, fRefreshMilliHz);
+			return false;
+		}
 		fRefresh16 = (uint32_t)((fPclk << 16) / ((uint64_t)fHT * fVT));
 		fFrameNs = (uint64_t)fHT * fVT * 1000000000ull / fPclk;
 		fDataMBoot = rd(TRANS_DATA_M1(p)); fDataNBoot = rd(TRANS_DATA_N1(p)) & 0xFFFFFF;
@@ -4207,13 +4469,18 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fPCI = OSDynamicCast(IOPCIDevice, provider);
 	if (!fPCI) return false;
 	char dummy[8];
+	fUma = fPCI->configRead16(2) == 0x7d55;
+	if (fUma) {
+		if (!bootArg("-intelxe_allow_mtl") || !bootArg("-intelxefb_allow_mtl") || bootArg("-intelxe_nofb") || bootArg("-intelxefb_off") || bootArg("-x")) return false;
+		fVrrAllowed = fRates = fCommonRates = false;
+	}
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_noscale", dummy, sizeof(dummy))) { fScaling = false; FBLOG("scaled modes off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_norates", dummy, sizeof(dummy))) { fRates = false; FBLOG("other refresh rates off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_edidonly", dummy, sizeof(dummy))) { fCommonRates = false; FBLOG("VRR common rates off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nogamma", dummy, sizeof(dummy))) { fGammaAllowed = false; FBLOG("pipe gamma off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_novrr", dummy, sizeof(dummy))) { fVrrAllowed = false; FBLOG("VRR off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nohwcursor", dummy, sizeof(dummy))) { fCurAllowed = false; FBLOG("hardware cursor off by boot-arg"); }
-	{
+	if (!fUma) {
 		char nv[8];
 		if (intelxeBootArg("IntelXeFB", "-intelxefb_pipeb", dummy, sizeof(dummy)) || (nvramRead("intelxefb-pipeb", nv, sizeof nv) && nv[0] == '1')) {
 			fPipeBAllowed = true;
@@ -4227,19 +4494,24 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	IODeviceMemory *ap = fPCI->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
 	if (!fMMIO || !ap || fMMIO->getLength() < kGsm + 0x800000) { FBLOG("BAR0 or BAR2 is not available"); OSSafeReleaseNULL(fMMIO); return false; }
 	fRegs = (volatile uint8_t *)fMMIO->getVirtualAddress();
+	if (fUma && !intelxeuma::display14(rd(0x510a0))) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
 	pteWriterGet();   // ggttwa: before the first GGTT entry this kext writes
-	if (!adoptFirmwareMode(ap->getPhysicalAddress(), ap->getLength())) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
+	if (!adoptFirmwareMode(ap->getPhysicalAddress(), ap->getLength())) {
+		OSSafeReleaseNULL(fIntelXe);
+		OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
+		return false;
+	}
 	guardBegin();   // before anything that could take the machine down; published before the framebuffer is
 	probeEdid();
 	parseEdid();
-	vrrProbeCaps();
-	buildModes();
-	(void)ggttReserve(fSurf, (uint64_t)fRowBytes * fHeight, "the firmware's surface");
+	if (!fUma) { vrrProbeCaps(); buildModes(); }
+	if (!fUma) (void)ggttReserve(fSurf, (uint64_t)fRowBytes * fHeight, "the firmware's surface");
 	fSlotsOwned = ggttReserve(kSlotGgtt, (uint64_t)kSlotSpan * kSlots, "the scan-out slots");
-	fSlotsOk = fSlotsOwned >= 0;
+	fSlotsOk = fUma ? fSlotsOwned == 1 : fSlotsOwned >= 0;
 	fCurOwned = ggttReserve(kCurGgtt, kCurBytes, "the cursor");
-	if (fCurOwned < 0) fCurAllowed = false;
+	if (fCurOwned < (fUma ? 1 : 0)) fCurAllowed = false;
 	fHomeOwned = ggttReserve(kHomeGgtt, kHomeMax, "the HiDPI home surface");
+	if (fUma) buildModes();
 	{
 		// CDCLK_CTL bits 10:0, the CD frequency decimal: (MHz - 1) x 2 in u10.1 (intel_cdclk.c bxt_set_cdclk)
 		const uint32_t cd = rd(0x46000) & 0x7FF;
@@ -4283,6 +4555,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 		FBLOG("plane scaler detach on a mode change: %s", intelxescale::lateDetach(gScalerLateDetach, gGpuScale)
 		      ? "after the plane arm (Linux order: intelxefb_scaler_late_detach or gpuscale)" : "before the plane arm (default)");
 	}
+	if (fUma) setProperty("built-in", true);
 	publishScalerInfo();
 	{
 		// IntelXe Manager's display settings, kept in NVRAM (the sysctls of the same names change them until the next boot):
@@ -4315,7 +4588,8 @@ bool IntelXeFramebuffer::start(IOService *provider)
 			}
 			opt->release();
 		}
-		vrrModesInit();
+		if (fUma) publishTimingRange(true);
+		else vrrModesInit();
 	}
 	uint32_t since = usSinceVblank();
 	fVblLocked = since != ~0u;
@@ -4330,7 +4604,19 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	fHpdImrLock = IOSimpleLockAlloc();
 	fFlipLock = IOSimpleLockAlloc();
 	nanoseconds_to_absolutetime(100000000ull, &fPend100ms);
-	if (!IOFramebuffer::start(provider)) {
+	if (fUma) panelInit();
+	if ((fUma && (!fDispLock || !fFlipLock)) || !IOFramebuffer::start(provider)) {
+		if (fUma) {
+			panelStop();
+			OSSafeReleaseNULL(fCurMap);
+			systemFree(fUmaCur, kCurGgtt);
+			if (fCurSrc) { IOFree(fCurSrc, kCurBytes); fCurSrc = nullptr; }
+			if (fCurLock) { IOSimpleLockFree(fCurLock); fCurLock = nullptr; }
+			if (fCurImgLock) { IOLockFree(fCurImgLock); fCurImgLock = nullptr; }
+			if (fEdidParse) { IOFree(fEdidParse, sizeof(*fEdidParse)); fEdidParse = nullptr; }
+			ggttRelease();
+			OSSafeReleaseNULL(fIntelXe);
+		}
 		guardAbandon(); fGuardStage = 0;
 		if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
 		OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
@@ -4430,6 +4716,9 @@ bool IntelXeFramebuffer::start(IOService *provider)
 
 void IntelXeFramebuffer::stop(IOService *provider)
 {
+	dispLock();
+	fStopping = true;
+	dispUnlock();
 	fEdidStopping = true;   // edidhpd: no new detection or retry from here on; one in flight holds fEdidLock throughout:
 	if (fEdidLock) { IOLockLock(fEdidLock); IOLockUnlock(fEdidLock); }   // done before fPipeBLock and the rest go
 	if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
@@ -4460,10 +4749,11 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		cursorPark(true);
 		wr(CUR_WM(fPipe, 0), 0); wr(CUR_BUF_CFG(fPipe), 0); wr(CURBASE(fPipe), kCurGgtt);
 		IOSleep(30);
-		for (uint32_t off = 0; off < kCurBytes; off += 0x1000) pteW(kCurGgtt + off, 0);
+		if (!fUma) for (uint32_t off = 0; off < kCurBytes; off += 0x1000) pteW(kCurGgtt + off, 0);
 		fCurReady = false;
 	}
 	OSSafeReleaseNULL(fCurMap);
+	if (!fUma || (fRegs && fPipe >= 0 && !(rd(CURCNTR(fPipe)) & 0x27))) systemFree(fUmaCur, kCurGgtt);
 	if (fCurBo) {   // the plane is off and the GGTT window cleared above: IntelXe.kext may reuse the VRAM
 		if (IOService *b = intelxe())
 			if (const OSSymbol *f = OSSymbol::withCString("intelxeDispVramFree")) { b->callPlatformFunction(f, false, fCurBo, nullptr, nullptr, nullptr); f->release(); }
@@ -4472,7 +4762,6 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fCurSrc) { IOFree(fCurSrc, kCurBytes); fCurSrc = nullptr; }
 	if (fEdidParse) { IOFree(fEdidParse, sizeof(*fEdidParse)); fEdidParse = nullptr; }
 	if (fCurImgLock) { IOLockFree(fCurImgLock); fCurImgLock = nullptr; }
-	fStopping = true;
 	blank(false);   // unloading must not leave the panel dark
 	if (fRegs && fPipe >= 0) {   // stage 3: back to the firmware's surface, then the slots go
 		dispLock();
@@ -4480,9 +4769,12 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		homeLocked();
 		dispUnlock();
 		for (int t = 0; t < 100 && surfLive() != fSurf; t++) IOSleep(1);
-		homeBigFree();
 		dispLock();
-		for (int i = 0; i < kSlots; i++) if (fSlot[i].used) slotClearLocked(i);
+		if (!fUma || (surfLive() != kHomeGgtt && surfArmed() != kHomeGgtt)) homeBigFree();
+		for (int i = 0; i < kSlots; i++) if (fSlot[i].used && !fSlot[i].quarantined) {
+			const uint32_t g = kSlotGgtt + (uint32_t)i * kSlotSpan;
+			if (!fUma || (surfLive() != g && surfArmed() != g)) slotClearLocked(i);
+		}
 		dispUnlock();
 	}
 	if (fFlipLock) {
@@ -4515,8 +4807,10 @@ void IntelXeFramebuffer::stop(IOService *provider)
 	if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
 	if (fReplug) { thread_call_cancel(fReplug); while (!thread_call_free(fReplug)) { thread_call_cancel(fReplug); IOSleep(5); } fReplug = nullptr; }
 	if (fEdidLock) { IOLockLock(fEdidLock); IOLockUnlock(fEdidLock); IOLockFree(fEdidLock); fEdidLock = nullptr; }
+	panelStop();
+	dispLock();
 	OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
-	if (fDispLock) { IOLockFree(fDispLock); fDispLock = nullptr; }
+	dispUnlock();
 	if (fFlipLock) { IOSimpleLockFree(fFlipLock); fFlipLock = nullptr; }
 	if (fHpdImrLock) { IOSimpleLockFree(fHpdImrLock); fHpdImrLock = nullptr; }
 	if (fCurLock) { IOSimpleLockFree(fCurLock); fCurLock = nullptr; }
@@ -4586,6 +4880,8 @@ int IntelXeFramebuffer::i2cAux(uint32_t ctl, uint8_t req, const uint8_t *data, u
 // any (the second pipe's).
 int IntelXeFramebuffer::dpcd(uint32_t addr, uint8_t *buf, uint32_t len, bool write)
 {
+	// eDP AUX is owned by panelTransfer under fDispLock after the EDID probe.
+	if (fUma) return -1;
 	return dpcdAt(fAux, addr, buf, len, write);
 }
 
@@ -4659,9 +4955,9 @@ void IntelXeFramebuffer::probeEdid()
 	uint32_t port = (rd(TRANS_DDI_FUNC_CTL(fPipe)) >> 27) & 0xF;   // 1 + enum port (A 0, B 1, TC1 3 ...)
 	int first = intelxehpd::auxIndexForDdiSelect(port);
 	// the panel's HPD pin (encoder->hpd_pin, hpd_mtp): DDI A/B -> SDE 16/17, TC1-4 -> SDE 24-27
-	fHpdPin = intelxehpd::hpdPinForDdiSelect(port);
+	fHpdPin = fUma ? 0 : intelxehpd::hpdPinForDdiSelect(port);
 	fAuxPort = first;   // edidhpd: the port's own AUX channel, tried again at a hotplug if nothing answered now
-	for (int k = -1; k < 6; k++) {
+	for (int k = -1; k < (fUma ? 0 : 6); k++) {
 		int a = k < 0 ? first : k;
 		if (a < 0 || (k >= 0 && a == first)) continue;
 		uint32_t ctl = kAuxCtl[a], before = rd(ctl);
@@ -4716,7 +5012,7 @@ void IntelXeFramebuffer::buildModes()
 	pn.vrr = fVrrCapable && fVrrAllowed; pn.vrrMin = (int)fVrrMinHz; pn.vrrMax = (int)fVrrMaxHz;
 	pn.scaling = fScaling; pn.rates = fRates; pn.commonRates = fCommonRates; pn.maxVtotal = 8192;
 	pn.edid = fEdidParse;
-	if (fEdidParse && fEdidParse->count) {
+	if (!fUma && fEdidParse && fEdidParse->count) {
 		const uint32_t ddi = fPipe >= 0 ? rd(TRANS_DDI_FUNC_CTL(fPipe)) : 0, sel = (ddi >> 27) & 0xF, w = (ddi >> 1) & 7;
 		intelxeedid::Sink sk = {};
 		sk.maxDotclk = 1305600;   // intel_cdclk.c:3401: 2 pixels/clock x 652800 kHz (display 11+, 38.4 MHz ref)
@@ -4754,9 +5050,19 @@ void IntelXeFramebuffer::buildModes()
 			IOFree(valid, sizeof(intelxeedid::Mode) * intelxeedid::kMaxModes);
 		}
 	}
-	if (!fNumModes) {
+	if (!fUma && !fNumModes) {
 		fNumModes = intelxeedid::fallbackDriverModes(pn, fModes, intelxeedid::kMaxDriverModes);
 		FBLOG("modes: no usable EDID modes, the fixed table: %d modes", fNumModes);
+	}
+	if (fUma) {
+		// Keep the firmware timing for native and scaled modes.
+		fNumModes = 1;
+		fModes[0] = {(uint16_t)fWidth, (uint16_t)fHeight, fVT, fRefreshMilliHz, fRefreshMilliHz, intelxeedid::kWhyFirmware, false, 0};
+		if (fScaling && fHomeOwned == 1 && fWidth == 2880 && fHeight == 1920) {
+			fModes[1] = fModes[0];
+			fModes[1].w = 3072; fModes[1].h = 2048;
+			fNumModes++;
+		}
 	}
 	// The pipe still runs the firmware's timing, so the current (and startup) mode is the firmware's entry, which is not
 	// id 1 when an EDID rate above it sorted first (165 Hz before the GOP's 59.99 Hz on a 3440x1440 panel). Reporting 1
@@ -5364,6 +5670,7 @@ bool IntelXeFramebuffer::powerWellOn(int idx)
 // the pipe's well is on (clock gating on), set again before it goes off. debug.intelxefb_wa_skip bit 0 leaves it out.
 void IntelXeFramebuffer::dssPipeGating(int idx, bool disable)
 {
+	if (fUma) return;
 	using namespace intelxeplan;
 	const uint32_t bit = dssGatingBit(idx);
 	if ((gDispWaSkip & 1) || !bit) return;
@@ -5638,6 +5945,7 @@ int IntelXeFramebuffer::pipeBCommand(int v)
 // written, no AUX transaction: the connectors are the last scan's (only with -intelxefb_pipeb).
 int IntelXeFramebuffer::pipeBPlanText(char *b, int n)
 {
+	if (fUma) return snprintf(b, (size_t)n, "internal eDP only");
 	using namespace intelxeplan;
 	Txt t = { b, n, 0 };
 	b[0] = 0;

@@ -1779,7 +1779,7 @@ static void nvmtl_scanbuf_release(nvmtl_scanbuf *b) {
 }
 static unsigned long long g_scanout_copies, g_scanout_binds;
 static bool nvmtl_scanout_on(void) {
-    if (nvmtl_vk_is_integrated()) return false;
+    // The present client gates integrated scan-out on the M3 boot argument.
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_SCANOUT"); const bool ws = getprogname() && !strcmp(getprogname(), "WindowServer");
         on = !(e && e[0] == '0') && ws && nvmtl_vk_vendor() == 0x8086;
@@ -1841,7 +1841,7 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
     }
     if (!e) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }
     // not presented, but a composite the GPU streams and that has an accelerator resource: a readback binding (op 3)
-    const int readback = ask == 2 && srow >= w * 4 && !(srow & 3) && nvmtl_ws_is_streaming_with_resource(sid, 20);
+    const int readback = !nvmtl_vk_is_integrated() && ask == 2 && srow >= w * 4 && !(srow & 3) && nvmtl_ws_is_streaming_with_resource(sid, 20);
     if (readback) { pitch = srow; bytes = (size_t)pitch * h; }
     e->sid = sid; e->w = w; e->h = h; e->pitch = pitch; e->state = -1; e->tried = now; e->readback = readback;
     if (ask && !readback) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }   // not presented yet, another size, flips off: asked again later
@@ -1890,6 +1890,7 @@ static void nvmtl_scanout_put(nvmtl_scanout *e) { if (e) pthread_mutex_unlock(&g
 // disarmed phase 4 everywhere and left CPU readers with stale pages.
 #include "nvmtl_scanout_p4.h"
 static nvmtl_sorb_mode nvmtl_scanout_rb_mode(void) {
+    if (nvmtl_vk_is_integrated()) return NVMTL_SORB_FULL; // VRAM page-off is unavailable on UMA
     static int env = -1, was = -1;
     if (env < 0) { const char *e = getenv("NVMTL_SCANOUT_READBACK"); env = (int)nvmtl_sorb_parse(e);
         if (nvmtl_scanout_on()) nvlog("scan-out: bound composites: %s (NVMTL_SCANOUT_READBACK=%s)", nvmtl_sorb_name((nvmtl_sorb_mode)env), e ? e : "unset"); }

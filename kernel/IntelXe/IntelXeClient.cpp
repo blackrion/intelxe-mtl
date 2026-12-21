@@ -230,7 +230,7 @@ bool IntelXe::l2Flush() {
 //   requires one physical run and returns only dpa. Either way the BO is pinned (never moved, its VRAM kept) until
 //   "intelxeScanoutUnpin".
 struct IntelXeScanoutPin {
-	uint32_t version;   // 1 or 2
+	uint32_t version;   // 1/2 VRAM, 3 system DMA runs (same layout as 2)
 	uint32_t status;    // errno: 0, ENOENT (no binding), ENOTSUP (not VRAM; v1: not one run), EINVAL, EBUSY (moving), E2BIG
 	void *task;
 	uint64_t va, size, dpa;   // dpa out: the first byte's DPA (v1: the whole range is contiguous from it)
@@ -333,9 +333,10 @@ IOReturn IntelXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
 	if (fn && p1 && fn->isEqualTo("intelxePinPut")) { xePinPut(p1); return kIOReturnSuccess; }
 	if (fn && fn->isEqualTo("intelxeScanoutPin")) {
 		auto *r = static_cast<IntelXeScanoutPin *>(p1);
-		if (!r || (r->version != 1 && r->version != 2) || (r->version == 2 && (!r->runs || !r->maxRuns)))
+		if (!r || !gXePlat || (gXePlat->isDgfx ? (r->version != 1 && r->version != 2) : r->version != 3) ||
+		    (r->version >= 2 && (!r->runs || !r->maxRuns)))
 			return kIOReturnBadArgument;
-		r->status = r->version == 2 ? (uint32_t)xeScanoutPin(r->task, r->va, r->size, &r->dpa, &r->pin, r->runs, r->maxRuns, &r->nRuns)
+		r->status = r->version >= 2 ? (uint32_t)xeScanoutPin(r->task, r->va, r->size, &r->dpa, &r->pin, r->runs, r->maxRuns, &r->nRuns)
 		                            : (uint32_t)xeScanoutPin(r->task, r->va, r->size, &r->dpa, &r->pin);
 		return r->status ? kIOReturnNotFound : kIOReturnSuccess;
 	}
@@ -395,6 +396,27 @@ IOReturn IntelXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
 		if (!p1) return kIOReturnBadArgument;
 		xeDispVramFree(p1);
 		return kIOReturnSuccess;
+	}
+	// Use the same IODMACommand and resume record as kernel GGTT buffers.
+	if (fn && fn->isEqualTo("intelxeDisplaySystem")) {
+		if (!up || !gXePlat || gXePlat->isDgfx) return kIOReturnNotReady;
+		auto *mem = static_cast<IOBufferMemoryDescriptor *>(p1);
+		if (!mem) return xeGgttInvalWait(xeGgttInvalidate(0)) ? kIOReturnSuccess : kIOReturnError;
+		const uint32_t at = (uint32_t)(uintptr_t)p2;
+		const auto len = mem->getLength();
+		if (!len || (len & 4095) || (at & 4095) || len > (1ull << 32) - at) return kIOReturnBadArgument;
+		if (p3) {
+			flushRange(mem->getBytesNoCopy(), len);
+			const int err = ggttMapMem(mem, at);
+			if (!err) return kIOReturnSuccess;
+			// Roll back only installs that could have written PTEs.
+			if (err != EFAULT && err != ETIMEDOUT) return kIOReturnError;
+		}
+		if (!ggttClear(at, (uint32_t)len)) {
+			if (p3) mem->retain(); // failed install, caller drops its reference
+			return kIOReturnError;
+		}
+		return p3 ? kIOReturnError : kIOReturnSuccess;
 	}
 	if (fn && fn->isEqualTo("intelxeGgttAlloc")) {
 		auto *r = static_cast<IntelXeGgttRange *>(p1);

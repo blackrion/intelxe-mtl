@@ -190,8 +190,10 @@ def tester_problems(sup):
         return out + ['kernel/IntelXe/build.py MTL_TESTER_MATCH: %s' % e]
     if set(mtl) != {'7d55'} or set(mtl) & {d['id'] for d in sup['devices']} or 'd.testerBootArg = gfx ? "intelxe_allow_mtl"' not in src:
         out.append('MTL tester must be unsupported 7d55 only with intelxe_allow_mtl')
-    if build.count('IOPCIMatch=MTL_TESTER_MATCH') != 1 or "'IntelXe-MTL':dict(IOClass='IntelXe'" not in build:
-        out.append('MTL tester personality must be IntelXe only')
+    if (build.count('IOPCIMatch=MTL_TESTER_MATCH') != 2 or "'IntelXe-MTL':dict(IOClass='IntelXe'" not in build
+            or "'IntelXeFB-MTL':dict(IOClass='IntelXeFramebuffer'" not in build
+            or 'bootArg("-intelxefb_allow_mtl")' not in read('kernel/IntelXeFB/IntelXeFB.cpp')):
+        out.append('MTL tester personality must cover IntelXe and IntelXeFB')
     return out
 
 
@@ -255,7 +257,7 @@ def main():
         print('FAIL  ' + p)
     if not bad:
         print('ok    kernel descriptor %s holds every id; %d files name every card' % (sup['kernel_ids'], len(MENTIONS)))
-        print('ok    IntelXe-MTL tester only 7d55, boot-arg -intelxe_allow_mtl')
+        print('ok    MTL tester only 7d55, -intelxe_allow_mtl and display opt-in -intelxefb_allow_mtl')
         print('ok    BMG-G31 tester personality (build.py G31_TESTER_MATCH) = kIdsBMGG31, boot-arg -intelxe_allow_g31')
         print('ok    %s is what data/platforms.json gives' % SWIFT)
     print('devices: %d supported (%s), %d problem(s)' % (len(ids), ' '.join(ids), bad))

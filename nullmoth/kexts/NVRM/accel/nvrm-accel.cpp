@@ -111,6 +111,8 @@ static int gNvAccelArmed = 0;
 // first sees this accelerator. Off: -intelxe_noaccel (and safe mode): registered at start, nothing armed, as before.
 // nmxearlyreg=1 registers at start even with arming on (WindowServer then gets no B580 device until it restarts).
 class NVAccel;
+static bool gNmxHeadless;
+static void nmxScanRetryEnable(bool enable);
 static bool gNmxUMA; // Same singleton as NVAccel::gAccel and the scan-out slots.
 static int gNmxAuto = 0;        // this boot arms on its own
 static int gNmxAutoState = 0;   // 1 waiting for IntelXeFB, 2 arming, 3 armed, -1 held by IntelXeFB, -2 no device control, -3 arm failed, -4 no framebuffer
@@ -1226,7 +1228,9 @@ public:
                 char d[8]; int early = 0;
                 IOPCIDevice *pd = OSDynamicCast(IOPCIDevice, provider);
                 // MTL stays headless until IntelXeFB matches it. Keep Metal available to apps.
-                gNmxAuto = !gNmxUMA && pd && pd->configRead16(0x00) == 0x8086 && !intelxeBootArg("NMXAccel", "-intelxe_noaccel", d, sizeof d) &&
+                gNmxHeadless = gNmxUMA && (!intelxeBootArg("NMXAccel", "-intelxefb_allow_mtl", d, sizeof d) ||
+                    intelxeBootArg("NMXAccel", "-intelxe_nofb", d, sizeof d) || intelxeBootArg("NMXAccel", "-intelxefb_off", d, sizeof d));
+                gNmxAuto = !gNmxHeadless && pd && pd->configRead16(0x00) == 0x8086 && !intelxeBootArg("NMXAccel", "-intelxe_noaccel", d, sizeof d) &&
                            !PE_parse_boot_argn("-x", d, sizeof d);
                 PE_parse_boot_argn("nmxearlyreg", &early, sizeof early);
                 if (gNmxAuto) {
@@ -1251,12 +1255,12 @@ public:
                     autoNote("waiting for IntelXeFB (registered at start; debug.nmxaccelfb reads 1 while the arm is pending)");
                     registerOnce("start");
                 } else {
-                    setProperty("NMXAutoArm", gNmxUMA ? "off (headless MTL)" : "off (-intelxe_noaccel, safe mode or not Intel)");
+                    setProperty("NMXAutoArm", gNmxHeadless ? "off (headless MTL)" : "off (-intelxe_noaccel, safe mode or not Intel)");
                     registerOnce("start");
 #ifdef NMX_NOMETAL_FALLBACK
                     // WindowServer is refused from the start here; the other GPU's accelerator may still be starting, so
                     // decide after 20 s (chosen: the iGPU accelerator and WindowServer's first start are both earlier)
-                    if (!gNmxUMA && (fNoMetalCall = thread_call_allocate(&NVAccel::noMetalFire, this))) {
+                    if (!gNmxHeadless && (fNoMetalCall = thread_call_allocate(&NVAccel::noMetalFire, this))) {
                         uint64_t when = 0; clock_interval_to_deadline(20, kSecondScale, &when);
                         thread_call_enter1_delayed(fNoMetalCall, (thread_call_param_t)"auto-arm off", when);
                     }
@@ -1267,6 +1271,9 @@ public:
             registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
 #endif
             gAccel = this; gEnableAccel = &NVAccel::enableFromHook;
+#ifdef NMX_ACCEL
+            nmxScanRetryEnable(true);
+#endif
             for (unsigned i = 0; i < NV_CARRIERS; i++) {
                 IOAccelNVRMCarrier *c = OSTypeAlloc(IOAccelNVRMCarrier);
                 if (!c) break;
@@ -1412,6 +1419,7 @@ public:
             // clean shutdown writes NVRAM anyway
             o->release();
         }
+        if (gAccel == this) nmxScanRetryEnable(false);
         if (fRegDeadline) thread_call_cancel(fRegDeadline);
         if (fAutoCall) thread_call_cancel(fAutoCall);
         if (fHeadsCall) thread_call_cancel(fHeadsCall);
@@ -1929,6 +1937,7 @@ static IOReturn nvIopCopyOut(NVAccel *a, IOService *fb, unsigned head, const vol
 #endif
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
+    if (q.actualSize < (unsigned long long)h * q.pitch) NVIOP_FAIL(kIOReturnBadArgument, "short scanout mapping");
     nvAccelIopHome(fb, head);
     // Row by row with memcpy: the common bytes of each row (the narrower pitch, whole words) of the h rows both have. The
     // scanout is IntelXeFB's write-combined BAR2 mapping, where 32-bit volatile stores, one load and one store per word,
@@ -3684,6 +3693,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     }
 
     const unsigned rows = (h < q.height) ? h : q.height;
+    if (q.actualSize < (unsigned long long)rows * q.pitch) return false;
     const unsigned rowb = ((pitch < q.pitch) ? pitch : q.pitch) & ~3u;
     const unsigned words = rowb / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
@@ -3870,7 +3880,7 @@ struct NMXScanout {
     unsigned int vrrFlags, vrrMinExt, vrrMaxExt, pad2;
     // version 3 (IntelXeFBScanoutVersion >= 3): op 0 maps the buffer from DPA runs instead of one contiguous dpa
     const struct IntelXeDpaRun *runs;
-    unsigned int nRuns, pad3;
+    unsigned int nRuns, memoryFlags; // bit 0 system DMA, bit 1 Tile4
     // version 4 (IntelXeFBScanoutVersion >= 4): op 4 also answers the time since the pipe's last start of vblank (ns, ~0
     // when not live) and the frame length (ns): when a frame was due (dispboost, nmx_vbldue.h)
     unsigned long long vblAgoNs, frameNs;
@@ -3931,7 +3941,7 @@ static IOReturn nmxIntelXeCall(const char *fn, void *p1)
 // ─── scan-out bindings: surface ID -> GGTT slot (stage 3) ──────────────────────────────────────────────────────────
 enum { kNmxScOk = 0, kNmxScOff = 1, kNmxScNotPresented = 2, kNmxScGeometry = 3, kNmxScBusy = 4, kNmxScPin = 5,
        kNmxScNoSlot = 6, kNmxScNotFound = 7, kNmxScBad = 8, kNmxScNotWS = 9 };
-struct NMXScanBind { unsigned sid; uint32_t ggtt, gen, w, h, pitch; void *pin; void *owner; bool newer, readback; };   // newer: phase 4 (no readback); readback: op 3, never on the display
+struct NMXScanBind { unsigned sid; uint32_t ggtt, gen, w, h, pitch; void *pin; void *owner; bool newer, readback, orphaned; };   // newer: phase 4 (no readback); readback: op 3, never on the display
 static NMXScanBind gNmxScan[8];
 static volatile SInt32 gNmxPinV1;   // IntelXe.kext answered that it has no pin version 2
 static SInt64 gCntNmxPinRuns;      // binds whose VRAM came in more than one DPA run
@@ -3959,7 +3969,7 @@ static bool nmxScanLookup(unsigned sid, NMXScanBind *out)
     if (!l) return false;
     bool hit = false;
     IOLockLock(l);
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid) { *out = gNmxScan[i]; hit = true; break; }
+    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && !gNmxScan[i].orphaned) { *out = gNmxScan[i]; hit = true; break; }
     IOLockUnlock(l);
     return hit;
 }
@@ -4038,7 +4048,8 @@ static unsigned nmxScanDropLocked(unsigned i, bool force)
     r.op = 1; r.ggtt = b.ggtt; r.gen = b.gen; r.force = force;
     // a readback binding (op 3) was never given to the framebuffer: nothing to unmap
     IOReturn rr = b.readback ? kIOReturnSuccess : a ? nmxFbScanout(a->fFB, &r) : kIOReturnNotAttached;
-    if (rr == kIOReturnBusy) return kNmxScBusy;
+    if (rr == kIOReturnBusy || (gNmxUMA && !b.readback && rr != kIOReturnSuccess && rr != kIOReturnNotFound))
+        return kNmxScBusy;
     // unmapped (or the framebuffer is gone, or never knew the slot): the VRAM can go
     if (rr != kIOReturnSuccess && rr != kIOReturnNotFound) NMXLOG("scan-out slot 0x%x of surface 0x%x: unmap answered 0x%x -- released anyway", b.ggtt, b.sid, (unsigned)rr);
     if (b.pin) nmxIntelXeCall("intelxeScanoutUnpin", b.pin);
@@ -4046,12 +4057,65 @@ static unsigned nmxScanDropLocked(unsigned i, bool force)
     bzero(&b, sizeof b);
     return kNmxScOk;
 }
+static thread_call_t gNmxScanRetry;
+static bool gNmxScanRetryEnabled, gNmxScanRetryPending;
+
+static bool nmxScanReapOrphansLocked()
+{
+    bool pending = false;
+    for (unsigned i = 0; i < 8; ++i)
+        if (gNmxScan[i].sid && gNmxScan[i].orphaned && nmxScanDropLocked(i, true) == kNmxScBusy) pending = true;
+    return pending;
+}
+static void nmxScanRetryFire(thread_call_param_t, thread_call_param_t);
+static void nmxScanScheduleLocked()
+{
+    if (!gNmxScanRetryEnabled || gNmxScanRetryPending) return;
+    if (!gNmxScanRetry) gNmxScanRetry = thread_call_allocate(nmxScanRetryFire, nullptr);
+    if (!gNmxScanRetry) return; // next scan operation also retries
+    uint64_t when;
+    clock_interval_to_deadline(250, kMillisecondScale, &when);
+    gNmxScanRetryPending = true;
+    thread_call_enter_delayed(gNmxScanRetry, when);
+}
+static void nmxScanRetryFire(thread_call_param_t, thread_call_param_t)
+{
+    IOLockLock(gNmxScanLock);
+    gNmxScanRetryPending = false;
+    if (gNmxScanRetryEnabled && nmxScanReapOrphansLocked()) nmxScanScheduleLocked();
+    IOLockUnlock(gNmxScanLock);
+}
+static void nmxScanRetryEnable(bool enable)
+{
+    IOLock *l = nmxScanLock();
+    if (!l) return;
+    IOLockLock(l);
+    gNmxScanRetryEnabled = enable;
+    thread_call_t call = nullptr;
+    if (!enable) {
+        call = gNmxScanRetry;
+        gNmxScanRetry = nullptr;
+        gNmxScanRetryPending = false;
+    }
+    IOLockUnlock(l);
+    if (call) {
+        thread_call_cancel(call);
+        while (!thread_call_free(call)) { thread_call_cancel(call); IOSleep(5); }
+    }
+}
 static void nmxScanUnbindOwner(void *owner)
 {
     IOLock *l = nmxScanLock();
     if (!l) return;
     IOLockLock(l);
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid && gNmxScan[i].owner == owner) nmxScanDropLocked(i, true);
+    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid && gNmxScan[i].owner == owner) {
+        if (nmxScanDropLocked(i, true) == kNmxScBusy) {
+            gNmxScan[i].owner = nullptr;
+            gNmxScan[i].orphaned = true;
+            gNmxScan[i].newer = false;
+            nmxScanScheduleLocked();
+        }
+    }
     IOLockUnlock(l);
 }
 // op 0 query (va 0: may this surface be bound?), 1 bind, 2 unbind, 3 bind for readback only.
@@ -4063,10 +4127,13 @@ static void nmxScanUnbindOwner(void *owner)
 static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, uint64_t va, uint64_t size, unsigned w, unsigned h,
                           unsigned pitch, uint32_t *ggttOut)
 {
-    if (gNmxUMA) return kNmxScOff;
+    if (gNmxHeadless || (gNmxUMA && op == 3)) return kNmxScOff;
     NVAccel *a = NVAccel::gAccel;
     IOLock *l = nmxScanLock();
     if (!a || !l || !sid) return kNmxScBad;
+    IOLockLock(l);
+    if (nmxScanReapOrphansLocked()) nmxScanScheduleLocked();
+    IOLockUnlock(l);
     if (op == 2) {
         unsigned st = kNmxScNotFound;
         IOLockLock(l);
@@ -4090,11 +4157,13 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
     }
     if (op == 0) {   // the answer names the slot when the surface is bound already
         IOLockLock(l);
-        for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && ggttOut) *ggttOut = gNmxScan[i].ggtt;
+        for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && !gNmxScan[i].orphaned && ggttOut) *ggttOut = gNmxScan[i].ggtt;
         IOLockUnlock(l);
         return kNmxScOk;
     }
-    if ((op != 1 && op != 3) || !va) return kNmxScBad;
+    // op 4 explicitly identifies uncompressed Tile4. Ordinary Vulkan buffers (op 1) are linear.
+    const bool tile4 = gNmxUMA && op == 4;
+    if ((op != 1 && op != 3 && !tile4) || !va) return kNmxScBad;
     IOLockLock(l);
     unsigned slot = 8;
     for (unsigned i = 0; i < 8; i++) {
@@ -4115,9 +4184,9 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
             runs = (IntelXeDpaRun *)IOMalloc(runsCap * sizeof(IntelXeDpaRun));
             if (!runs) { pr = kIOReturnNoMemory; break; }
             bzero(&pin, sizeof pin);
-            pin.version = 2; pin.task = task; pin.va = va; pin.size = size; pin.maxRuns = runsCap; pin.runs = runs;
+            pin.version = gNmxUMA ? 3 : 2; pin.task = task; pin.va = va; pin.size = size; pin.maxRuns = runsCap; pin.runs = runs;
             pr = nmxIntelXeCall("intelxeScanoutPin", &pin);
-            if (pr == kIOReturnSuccess || pin.status != 7 /* E2BIG */ || pin.nRuns <= runsCap || pin.nRuns > 4096) break;
+            if (pr == kIOReturnSuccess || pin.status != 7 /* E2BIG */ || pin.nRuns <= runsCap || pin.nRuns > (gNmxUMA ? 16384u : 4096u)) break;
             IOFree(runs, runsCap * sizeof(IntelXeDpaRun)); runs = nullptr;
             runsCap = pin.nRuns;   // the count IntelXe.kext needs; nothing was pinned
         }
@@ -4127,7 +4196,7 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
         }
         if (pr != kIOReturnSuccess && runs) { IOFree(runs, runsCap * sizeof(IntelXeDpaRun)); runs = nullptr; }
     }
-    if (pr != kIOReturnSuccess && !runs) {
+    if (!gNmxUMA && pr != kIOReturnSuccess && !runs) {
         bzero(&pin, sizeof pin);
         pin.version = 1; pin.task = task; pin.va = va; pin.size = size;
         pr = nmxIntelXeCall("intelxeScanoutPin", &pin);
@@ -4141,11 +4210,15 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
     }
     NMXScanout r; bzero(&r, sizeof r);
     r.op = 0; r.dpa = runs && pin.nRuns ? runs[0].dpa : pin.dpa; r.size = size; r.width = w; r.height = h; r.pitch = pitch;
-    if (runs && pin.nRuns) { r.runs = runs; r.nRuns = pin.nRuns; }
+    if (runs && pin.nRuns) { r.runs = runs; r.nRuns = pin.nRuns; r.memoryFlags = pin.version == 3 ? (tile4 ? 3u : 1u) : 0; }
     IOReturn mr = readback ? kIOReturnSuccess : nmxFbScanout(a->fFB, &r);   // IntelXeFB copies the runs it keeps
     if (runs) { if (pin.nRuns > 1) OSAddAtomic64(1, &gCntNmxPinRuns); IOFree(runs, runsCap * sizeof(IntelXeDpaRun)); runs = nullptr; }
     if (mr != kIOReturnSuccess) {
-        nmxIntelXeCall("intelxeScanoutUnpin", pin.pin);
+        if (gNmxUMA && r.ggtt) { // failed map and failed rollback
+            NMXScanBind &b = gNmxScan[slot];
+            b.sid = sid; b.ggtt = r.ggtt; b.pin = pin.pin; b.orphaned = true;
+            nmxScanScheduleLocked();
+        } else nmxIntelXeCall("intelxeScanoutUnpin", pin.pin);
         IOLockUnlock(l);
         OSAddAtomic64(1, &gCntNmxBindRefused);
         NMXLOG("scan-out bind of surface 0x%x: the framebuffer would not map VRAM 0x%llx +%llu (0x%x)", sid, pin.dpa, size, (unsigned)mr);
@@ -4221,6 +4294,7 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
     // kNmxScNotFound (not bound by this client) / kNmxScBad (no family resource: a CPU lock would not page it off) - the
     // plugin then reads back after all. newer 0: page it off now if it is marked (before an unbind).
     if (selector == 2) {
+        if (gNmxUMA) return kIOReturnUnsupported;
         if (args->scalarInputCount < 2 || args->scalarOutputCount < 1) return kIOReturnBadArgument;
         const unsigned sid = (unsigned)args->scalarInput[0];
         const bool newer = args->scalarInput[1] != 0;
@@ -4536,7 +4610,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
         NMXScanBind b;
         if (nmxScanLookup(sid, &b) && !b.readback && b.w == s->getWidth() && b.h == s->getHeight()) {
             const uint64_t l2At = mach_absolute_time();
-            const IOReturn l2 = nmxIntelXeCall("intelxeL2Flush", nullptr);
+            const IOReturn l2 = gNmxUMA ? kIOReturnSuccess : nmxIntelXeCall("intelxeL2Flush", nullptr);
             nmxStage(kNmxStL2, l2At, mach_absolute_time());
             if (l2 != kIOReturnSuccess) {
                 // the slot may still be partly in the GPU's L2: never scan it out unflushed
@@ -4713,7 +4787,7 @@ static int nmxaccel_flip_sysctl SYSCTL_HANDLER_ARGS
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
     if (v != 0 && v != 1) return EINVAL;
-    if (gNmxUMA && v) return ENOTSUP;
+    if (gNmxHeadless && v) return ENOTSUP;
     gNmxFlip = v;
     return 0;
 }
@@ -5007,7 +5081,7 @@ static void nmxAutoArm(NVAccel *a)
     // swaps, no flips, one frame at a time - the stage-1 arm of intelxe-accel.sh
     const bool safe = gfb && gfb->getProperty("IntelXeFBAccelSafe") == kOSBooleanTrue;
     gSurfGpuOn = !safe && nmxSetting("nmxasync", "nmx-async", 1) ? 1 : 0;
-    gNmxFlip = !gNmxUMA && gSurfGpuOn && nmxSetting("nmxflip", "nmx-flip", 1) ? 1 : 0;
+    gNmxFlip = !gNmxHeadless && gSurfGpuOn && nmxSetting("nmxflip", "nmx-flip", 1) ? 1 : 0;
     // One frame per head by default again (boot-arg nmxdepth=2 or NVRAM nmx-depth=2: one more queued). With two, a frame
     // queued behind one in flight counts as complete early, WindowServer gets the previous surface back while its scan-out
     // buffer is still on the panel, and the next frame is copied into the buffer being scanned: tearing on moving edges,

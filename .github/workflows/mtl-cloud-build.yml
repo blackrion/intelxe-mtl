@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-mtl-stack:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
 
     steps:

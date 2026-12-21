@@ -2,6 +2,12 @@
 #pragma once
 #include <stdint.h>
 
+// Cold-boot integrated GSM can contain uninitialized DRAM outside the GOP mappings.
+static inline bool xpGgttWindowOk(bool dgfx, uint32_t n, uint32_t diff, uint32_t invalidHigh,
+                                  uint32_t validPresent) {
+	return diff == 0 || (!dgfx && n > 0 && validPresent == 0 && invalidHigh > n / 2);
+}
+
 // xe_wopcm.c __check_layout, no HuC upload. BIOS may partition up to MAX_WOPCM_SIZE.
 static inline bool xpWopcmFits(bool locked, uint32_t platformBytes, uint32_t base, uint32_t size, uint32_t upload) {
 	const uint32_t limit = locked ? 8u << 20 : platformBytes;

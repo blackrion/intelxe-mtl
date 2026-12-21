@@ -3703,7 +3703,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 			ring[n++] = (1u << 13) * 0x10001;    // DISABLE_STATE_CACHE_PERF_FIX (masked)
 		}
 	}
-	if (gXePlat->graphicsVerx100 == 1270 && eng->drmClass == 0) {
+	if (xeIsMtlGfx(gXePlat->graphicsVerx100) && eng->drmClass == 0) {
 		ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(1);
 		ring[n++] = xeMtlLrcWa.reg;
 		ring[n++] = xeMtlLrcWa.bits * 0x10001u;

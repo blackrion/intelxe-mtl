@@ -11,9 +11,31 @@ static inline bool xeFwMatches(const char *path, const char *name) {
 	return *base == *name;
 }
 
+static inline bool xeIsMtlGfx(uint32_t gfx) {
+	return gfx == 1270 || gfx == 1271 || gfx == 1274;
+}
+
+// xe_hw_engine.c read_compute_fuses: before Xe2 each CCS owns a slice of the compute DSS mask.
+static inline uint32_t xeComputeFuses(uint32_t gfx, uint32_t fuse4, uint64_t cDssMask, uint32_t platCcsMask) {
+	if (gfx >= 2000) return ((fuse4 >> 16) & 0xf) & platCcsMask;
+	if (gfx < 1250) return 0;
+	const unsigned numCcs = static_cast<unsigned>(__builtin_popcount(platCcsMask));
+	if (!numCcs || !cDssMask) return 0;
+	if (numCcs == 1) return platCcsMask;
+
+	const unsigned dssPerCcs = 32 / numCcs;
+	const uint64_t slice = (1ull << dssPerCcs) - 1;
+	uint32_t enabled = 0;
+	for (uint32_t remaining = platCcsMask; remaining; remaining &= remaining - 1) {
+		if (cDssMask & slice) enabled |= remaining & -remaining;
+		cDssMask >>= dssPerCcs;
+	}
+	return enabled;
+}
+
 static inline bool xeMtlIdentity(uint32_t graphics, uint32_t media, uint32_t display) {
 	auto ip = [](uint32_t g) { return (g >> 22) * 100 + ((g >> 14) & 255); };
-	return ip(graphics) == 1270 && ip(media) == 1300 && ip(display) == 1400;
+	return xeIsMtlGfx(ip(graphics)) && ip(media) == 1300 && ip(display) == 1400;
 }
 
 static constexpr uint32_t kSlots = 4096;

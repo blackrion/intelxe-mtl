@@ -56,7 +56,11 @@ int main() {
 	stolen();
 	constexpr unsigned gfx = 12u << 22 | 70u << 14, media = 13u << 22, display = 14u << 22;
 	assert(xeMtlIdentity(gfx | 3, media, display));
-	assert(!xeMtlIdentity(gfx + (1 << 14), media, display));
+	assert(xeMtlIdentity(0x0311c004, media, display));   // MateBook 14, 12.71 step 4
+	assert(xeMtlIdentity(12u << 22 | 74u << 14, media, display));
+	assert(!xeMtlIdentity(12u << 22 | 72u << 14, media, display));
+	assert(!xeMtlIdentity(12u << 22 | 69u << 14, media, display));
+	assert(!xeMtlIdentity(20u << 22 | 1u << 14, media, display));
 	assert(!xeMtlIdentity(gfx, ~0u, display) && !xeMtlIdentity(gfx, media, 0));
 	const auto m = xePlatformFind(0x7d55), b = xePlatformFind(0xe20b);
 	assert(m && b && !m->supported && !strcmp(m->testerBootArg, "intelxe_allow_mtl"));

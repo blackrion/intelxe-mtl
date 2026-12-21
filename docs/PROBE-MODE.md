@@ -160,7 +160,8 @@ the live USB of step 1. The boot-arg takes the id as it is, for example `xeprobe
 - **No display register writes.** Every MMIO write goes through one function, which refuses the display engine's ranges: 0x40000–0x9ffff (pipes, planes, transcoders, DDI, DMC) and 0x160000–0x16ffff (PHYs).
 - **No change to the firmware's GGTT entries.** The probe changes only the entries in its own 64 MB window, placed 128 MB below the top of the GuC-addressable GGTT. Before it uses the window, it checks three things:
   - the window does not overlap any lit plane's surface;
-  - every entry in the window is zero or one repeated value (a scratch page);
+  - all entries have the same value (zero or a scratch page). Only integrated GPUs allow a mixed window, and only if more than half the entries have at least one bit set in [63:54], suggesting uninitialized GSM, and no entry looks like a valid present PTE.
+    A single entry such as `0x800003` rules out this exception because bit 0 is set and all reserved bits in [63:54], [51:46] and [11:2] are clear. A uniformly random entry matches with probability 1 in 2²⁷.
   - on a discrete GPU, its VRAM test page lies above everything a lit surface uses (and at 64 MB or more).
 
   It saves the entries and puts them back at release.

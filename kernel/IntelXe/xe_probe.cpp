@@ -22,7 +22,7 @@
 // Rules the code keeps:
 // - The display pipe the firmware lit is never touched: no write to the display MMIO ranges (wr() refuses them),
 //   no change to a GGTT entry outside the probe's own window, which must not overlap a lit plane's surface and must
-//   hold only zero or one repeated (scratch) value before the probe uses it; the entries are put back at release.
+//   pass xpGgttWindowOk. All raw entries are put back at release.
 // - Stages 2 and up refuse when another GPU driver is attached to the device (IntelXe, Apple's, anything unknown).
 // - A watchdog (thread call) turns a stage that does not return within its limit into a panic that names the stage
 //   and step (debug.xeprobe.panic_on_stall, default 1), so a stall leaves a panic report instead of a frozen machine.
@@ -95,6 +95,7 @@ static constexpr uint32_t CTX_CONTEXT_CONTROL = 3, CTX_RING_HEAD = 5, CTX_RING_T
 // The probe takes any entry, supported or not. It reads name, preGmdid* (IP versions of families without GMD_ID; 0 =
 // read GMD_ID), isDgfx, wopcmBytes, gucStem and mocsUcIndex.
 #include "xe_platform.h"
+#include "xe_m1a.h"
 #include "xe_memregion.h"   // xeStolenDecodeIgfx (stage 1 on an integrated GPU from 12.70)
 
 // ─── state ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -387,8 +388,8 @@ bool XeProbe::ownedByOther(char *who, size_t len) {
 // ─── GGTT window ─────────────────────────────────────────────────────────────────────────────────────────────────
 // GGTT entries are 8 bytes at BAR0 + 8 MB (xe_ggtt_init_early). The probe takes 64 MB below GUC_GGTT_TOP
 // (0xfec00000) or the end of a smaller GGTT, minus 64 MB more: far from the firmware's surface, which GOP puts low
-// and IntelXeFB found at 0xfc000000 on the B580. The window must not overlap a lit plane, and its entries must all be
-// zero or one repeated value (a scratch page) before the probe changes them; they are saved and put back at release.
+// and IntelXeFB found at 0xfc000000 on the B580. The window must avoid lit planes and contain a repeated
+// value or uninitialized integrated GSM. Save every raw entry for restoration at release.
 bool XeProbe::windowInit(char *why, size_t len) {
 	if (winSaved) return true;
 	const uint64_t top = ggttSize < 0xfec00000ull ? ggttSize : 0xfec00000ull;
@@ -405,12 +406,14 @@ bool XeProbe::windowInit(char *why, size_t len) {
 		}
 	const uint32_t n = winSize >> 12;
 	uint64_t first = gsm[winBase >> 12], other = 0;
-	uint32_t diff = 0;
+	uint32_t diff = 0, invalidHigh = 0, validPresent = 0;
 	for (uint32_t i = 0; i < n; i++) {
 		const uint64_t p = gsm[(winBase >> 12) + i];
+		if (p & 0xffc0000000000000ull) ++invalidHigh;   // reserved bits 63:54
+		if ((p & 1) && !(p & 0xffcfc00000000ffcull)) ++validPresent;
 		if (p != first) { diff++; other = p; }
 	}
-	if (diff) {
+	if (!xpGgttWindowOk(dgfx, n, diff, invalidHigh, validPresent)) {
 		snprintf(why, len, "GGTT window 0x%x in use: %u of %u entries differ (0x%llx vs 0x%llx)", winBase, diff, n, first, other);
 		return false;
 	}
@@ -421,7 +424,11 @@ bool XeProbe::windowInit(char *why, size_t len) {
 	}
 	for (uint32_t i = 0; i < n; i++) winSaved[i] = gsm[(winBase >> 12) + i];
 	winNext = winBase;
-	say("GGTT window 0x%x-0x%x (entries were 0x%llx)\n", winBase, winBase + winSize, first);
+	if (diff)
+		say("GGTT window 0x%x-0x%x accepted uninitialized integrated GSM (%u/%u entries with reserved bits set)\n",
+			winBase, winBase + winSize, invalidHigh, n);
+	else
+		say("GGTT window 0x%x-0x%x (entries were 0x%llx)\n", winBase, winBase + winSize, first);
 	return true;
 }
 
@@ -631,8 +638,8 @@ int XeProbe::stageIdentity(XpResult &r) {
 }
 
 // ─── stage 2: forcewake and engines ──────────────────────────────────────────────────────────────────────────────
-// xe_hw_engine.c read_media_fuses (polarity inverted before 12.50), read_compute_fuses_from_reg (XEHP_FUSE4
-// CCS_EN_MASK 19:16), engine bases from xe_hw_engine.c engine_infos. Media engines live on the media GT from 13.00.
+// xe_hw_engine.c read_media_fuses (polarity inverted before 12.50), read_compute_fuses,
+// engine bases from xe_hw_engine.c engine_infos. Media engines live on the media GT from 13.00.
 int XeProbe::stageForcewake(XpResult &r) {
 	step("forcewake GT");
 	if (!forcewake(true)) {
@@ -653,10 +660,11 @@ int XeProbe::stageForcewake(XpResult &r) {
 	const uint32_t rawMf = mf;
 	if (gfx < 1250) mf = ~mf;
 	const uint32_t vdbox = mf & 0xff, vebox = (mf >> 16) & 0xf;
-	const uint32_t ccs = gfx >= 1250 ? (rd(XEHP_FUSE4) >> 16) & 0xf : 0;
+	const uint32_t cDss = rd(XEHP_GT_COMPUTE_DSS_ENABLE), fuse4 = rd(XEHP_FUSE4);
+	const uint32_t platCcsMask = fam ? xePlatformEngines(fam, XE_HW_ENGINE_CCS0, 4) : 0xf;
+	const uint32_t ccs = xeComputeFuses(gfx, fuse4, cDss, platCcsMask);
 	say("fuses: EU 0x%08x geometry DSS 0x%08x compute DSS 0x%08x, media 0x%08x (vdbox 0x%x vebox 0x%x), FUSE4 0x%08x (ccs 0x%x)\n",
-		rd(XELP_EU_ENABLE), rd(XELP_GT_GEOMETRY_DSS_ENABLE), rd(XEHP_GT_COMPUTE_DSS_ENABLE), rawMf, vdbox, vebox,
-		rd(XEHP_FUSE4), ccs);
+		rd(XELP_EU_ENABLE), rd(XELP_GT_GEOMETRY_DSS_ENABLE), cDss, rawMf, vdbox, vebox, fuse4, ccs);
 
 	// xe_gt_lrc_size: PPHWSP + hang replay size (render/compute 13 pages before Xe2, 3/2 on Xe2/Xe3; others 1)
 	const uint32_t rcsLrc = 0x1000 + (gfx >= 2000 ? 3 : 13) * 0x1000, ccsLrc = 0x1000 + (gfx >= 2000 ? 2 : 13) * 0x1000;
@@ -1016,7 +1024,6 @@ int XeProbe::stageStore(XpResult &r) {
 		detail(r, "indirect ring state (graphics 35+) not in probe v1");
 		return ENOTSUP;
 	}
-	constexpr uint32_t ringSize = 0x4000;
 	auto *tgt = reinterpret_cast<volatile uint32_t *>(target.va());
 	storeStarted = true;
 	uint32_t ok = 0, tried = 0;
@@ -1132,7 +1139,6 @@ int XeProbe::stageReadback(XpResult &r) {
 	vp[0] = 0x22222222;
 	(void)vp[0];
 	// a second job on the copy engine's context: append to its ring, move the tail, SCHED_CONTEXT (0x1000)
-	constexpr uint32_t ringSize = 0x4000;
 	uint8_t *l = lrc[bcs].va();
 	auto *ring = reinterpret_cast<uint32_t *>(l);
 	auto *regs = reinterpret_cast<uint32_t *>(l + ringSize + 0x1000);

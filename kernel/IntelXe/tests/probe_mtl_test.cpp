@@ -6,6 +6,15 @@
 #include "xe_probe_lrc.inc"
 
 int main() {
+	assert(xpGgttWindowOk(true, 8, 0, 0, 8));
+	assert(xpGgttWindowOk(false, 8, 0, 0, 8));
+	assert(xpGgttWindowOk(false, 8, 7, 5, 0));
+	assert(!xpGgttWindowOk(false, 8, 7, 5, 1));
+	assert(!xpGgttWindowOk(false, 8, 7, 4, 0));
+	assert(!xpGgttWindowOk(false, 8, 1, 0, 0));
+	assert(!xpGgttWindowOk(true, 8, 7, 8, 0));
+	assert(!xpGgttWindowOk(false, 0, 1, 1, 0));
+
 	constexpr uint32_t kb = 1024, total = 4096 * kb, base = 16 * kb, size = total - base - 36 * kb;
 	assert(xpWopcmFits(false, total, base, size, size - 24 * kb));
 	assert(!xpWopcmFits(false, total, base, size, size - 24 * kb + 1));

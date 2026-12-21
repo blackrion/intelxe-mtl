@@ -2759,7 +2759,7 @@ void IntelXe::adsRegsets(void *adsBlob, uint8_t *area, uint32_t areaG, uint32_t 
 				}
 				if (e.drmClass == 0) r[m++] = {0xe194, steer | kMasked};   // HALF_SLICE_CHICKEN7 (14021402888, render)
 				if (e.drmClass == 0) r[m++] = {b + 0xe0, kMasked};        // rb7p: FF_SLICE_CS_CHICKEN1 (FtrPerCtxtPreemption...)
-			} else if (saveRC && gXePlat->graphicsVerx100 == 1270) {
+			} else if (saveRC && xeIsMtlGfx(gXePlat->graphicsVerx100)) {
 				for (const auto &wa : xeMtlEngineWas) r[m++] = {wa.reg, steer | kMasked};
 				if (e.drmClass == 0) r[m++] = {xeMtlSampler.reg, steer | kMasked};
 			}
@@ -3442,11 +3442,13 @@ int IntelXe::firstBatchSetupOnly() {
 		return err;
 	}
 
-	// Engines: RCS0, BCS0 (BCS8 is Linux's USM reserve) and the CCS instances XEHP_FUSE4 CCS_EN_MASK leaves on of those
-	// the platform's engine mask has (read_compute_fuses_from_reg), then hw_engine_setup_default_state +
+	// Engines: RCS0, BCS0 (BCS8 is Linux's USM reserve) and the platform's unfused CCS instances,
+	// then hw_engine_setup_default_state +
 	// xe_hw_engine_enable_ring for each, before the GuC load as in xe_gt_init.
 	gFuse4 = rd(0x9114);   // XEHP_FUSE4: CCS_EN_MASK 19:16, CFEG_WMTP_DISABLE 20 (waaudit: lrc_setup, xe_waaudit.h)
-	uint32_t ccs = (gFuse4 >> 16) & 0xf & xePlatformEngines(gXePlat, XE_HW_ENGINE_CCS0, 4);
+	const uint32_t gfx = gXePlat->graphicsVerx100;
+	const uint32_t cDss = gfx >= 1250 && gfx < 2000 ? rd(0x9144) : 0;   // XEHP_GT_COMPUTE_DSS_ENABLE
+	const uint32_t ccs = xeComputeFuses(gfx, gFuse4, cDss, xePlatformEngines(gXePlat, XE_HW_ENGINE_CCS0, 4));
 	gNumEngines = 0;
 	gEngines[gNumEngines++] = {0, 0, 0, 0, 0x2000, lrcLayout().render, 0x2000};   // RENDER
 	gEngines[gNumEngines++] = {1, 0, 0, 3, 0x22000, 0x2000, hwspOff};      // COPY: PPHWSP + 1 page
@@ -3469,7 +3471,7 @@ int IntelXe::firstBatchSetupOnly() {
 	}
 	if (ccs) wr(0x14800, 1u << 16 | 1u);                              // RCU_MODE: CCS enable
 
-	if (gXePlat->graphicsVerx100 == 1270) {
+	if (xeIsMtlGfx(gXePlat->graphicsVerx100)) {
 		// xe_wa.c gt_was, then engine_was once for the first render/compute engine.
 		for (const auto &wa : xeMtlGtWas) wr(wa.reg, rd(wa.reg) | wa.bits);
 		for (const auto &wa : xeMtlEngineWas) wr(wa.reg, wa.bits * 0x10001u);

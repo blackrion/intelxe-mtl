@@ -14,6 +14,16 @@
 #include "lrc.h"
 
 static void topology() {
+	assert(xeComputeFuses(1271, 0x231, 0xfe, 1) == 1);
+	assert(!xeComputeFuses(1271, 0x10231, 0, 1));
+	assert(!xeComputeFuses(1271, 0x231, 0xfe, 0));
+	assert(!xeComputeFuses(1249, ~0u, ~0ull, 1));
+	assert(xeComputeFuses(1255, 0, 0x80000100, 0xf) == 0xa);
+	assert(xeComputeFuses(1255, 0, 0x10000, 5) == 4);
+	assert(xeComputeFuses(2001, 0x1b0231, 0, 0xf) == 0xb);
+	assert(xeComputeFuses(2001, 0x1b0231, ~0ull, 3) == 3);
+	assert(!xeComputeFuses(2001, 0x231, 0xfe, 1));
+
 	assert(xeEuType(1270) == DRM_XE_TOPO_EU_PER_DSS);
 	assert(xeEuType(2001) == DRM_XE_TOPO_SIMD16_EU_PER_DSS);
 	for (unsigned f = 0; f < 256; ++f) {

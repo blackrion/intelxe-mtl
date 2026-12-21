@@ -43,6 +43,7 @@
 #include "xe_fd.h"
 #include "xe_uapi_args.h"
 #include "xe_m1b.h"
+#include "xe_m4.h"
 #include "xe_memregion.h"   // lnl: memory regions per platform (VRAM, system, stolen)
 #include "xe_tlbinval.h"
 #include "xe_bindq.h"   // rb8f: asynchronous binds, VMA user fences
@@ -211,7 +212,7 @@ static volatile int64_t gSysUsed;   // system-memory BOs (DRM_XE_MEM_REGION_CLAS
 static uint64_t gSysTotal;
 static uint32_t gRefClock, gGeomDss, gCompDss, gEuMask, gFfMode;
 static uint64_t gL3Mask;
-static uint32_t gGraphicsGmd;
+static uint32_t gGraphicsGmd, gMediaGmd;
 // kSlots 16-byte slots at GGTT seqnoG: dword 0 the completed seqno, 1 the seqno of the job that started last, 2 the
 // context's CTX_TIMESTAMP when it started (Linux keeps these in the LRC: seqno, start_seqno, ctx_job_timestamp),
 // rb7o: 3 on the media GT the ENGINE_ID register of the engine the last job started on (xe's utilization WA BB stores
@@ -582,7 +583,9 @@ struct XeQueue {
 	uint32_t jobCount;          // jobs in jobHead's FIFO (xe's job_cnt counts the running ones too)
 	XeQueue *schedNext;
 	bool onSched, closed;
+	bool lrcUc;   // Wa_22016122933, including the ring and PPHWSP
 	volatile bool banned;
+	bool mediaDetached;         // skipped registration on resume; never send this id to a later GuC
 	bool schedOffSent;          // SCHED_CONTEXT_MODE_SET(disable) sent (watchdog or teardown), gSchedLock
 	bool kernel;                // a kernel queue (migrate, golden context recording): never banned by the watchdog
 	// rb7j: from DRM_IOCTL_XE_EXEC_QUEUE_CREATE (init_policies / xe_lrc_init): the uAPI priority (XE_EXEC_QUEUE_PRIORITY_*,
@@ -1729,14 +1732,15 @@ void IntelXe::engActEnable(uint32_t gt) {
 		return;
 	}
 	const uint32_t base = g ? mEaG : eaG;
-	if (!ea.mem) ea.mem = alloc(kXeEaBytes, true);
+	if (!ea.mem) ea.mem = alloc(kXeEaBytes, true, xeMediaUc(gt, gXePlat->mediaVerx100));
 	if (!ea.mem || ggttMap(ea.mem, base, gt)) {
 		say("%sengine activity: no buffer\n", g ? "media " : "");
 		return;
 	}
 	// cleared before every hand-over: the records start again from zero, and the totals continue (xeEaEnable)
-	bzero(ea.mem->getBytesNoCopy(), kXeEaBytes);
-	flushRange(ea.mem->getBytesNoCopy(), kXeEaBytes);
+	auto *bytes = static_cast<uint8_t *>(ea.mem->getBytesNoCopy());
+	bzero(bytes, kXeEaBytes);
+	flushRange(bytes, kXeEaBytes);
 	ea.shift = xeEaGpmShift(rd(gt + 0xd00));   // RPM_CONFIG0 (forcewake held by the caller)
 	const uint64_t now = nowNs();
 	for (XeEaEngine &e : ea.eng) xeEaEnable(e, now);
@@ -2043,8 +2047,9 @@ int IntelXe::bringUp() {
 	}
 	gGeomDss = rd(XELP_GT_GEOMETRY_DSS_ENABLE);
 	gCompDss = rd(XEHP_GT_COMPUTE_DSS_ENABLE);
-	// Preserve the BMG descriptor ABI. MTL exposes only GT0.
+	// Preserve the BMG graphics descriptor ABI and report the media GMD on both platforms.
 	gGraphicsGmd = discrete ? 0 : rd(GMD_ID);
+	gMediaGmd = gXePlat->maxGtPerTile >= 2 ? rd(MEDIA_GT_GSI_OFFSET + GMD_ID) : 0;
 	gEuMask = xeEuMask(gXePlat->graphicsVerx100, rd(XELP_EU_ENABLE));
 	gL3Mask = xeL3Mask(gXePlat->graphicsVerx100, rd(0x9118), gFuse4);
 	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP and
@@ -2079,7 +2084,7 @@ int IntelXe::bringUp() {
 	if (discrete) vramClearInit();
 	// xe_device_probe brings both GTs up: the media GT's GuC, HuC and SLPC now, so its VCS engines are listed from the
 	// first query (debug.intelxe.video=0 or -intelxe_novideo: not; a failure is retried by mediaUp, at most every 10 s).
-	if (discrete && gVideoWanted) {
+	if (gXePlat->maxGtPerTile >= 2 && gVideoWanted) {
 		const int merr = mediaGucLoad();
 		say("media GT at bring-up: %s (%d)\n", merr ? "FAILED" : "up", merr);
 	}
@@ -2092,7 +2097,7 @@ int IntelXe::bringUp() {
 // GUC2HOST, and by waiters that time out (a missed interrupt) or run without interrupts.
 void IntelXe::gucPoll() {
 	gucPollGt(0);
-	if (mCtOn) gucPollGt(MEDIA_GT_GSI_OFFSET);
+	if (mediaOn()) gucPollGt(MEDIA_GT_GSI_OFFSET);
 }
 
 // The last H2G messages per GuC by fence, for naming the action a FAST_REQUEST failure reply refers to (fast_req_report).
@@ -2106,6 +2111,24 @@ static const char *h2gActionOf(uint32_t g, uint32_t fence) {
 			return buf[g];
 		}
 	return "unknown";
+}
+
+void IntelXe::xeMediaPublish(uint32_t count) {
+	if (gTlbLock) IOLockLock(gTlbLock);
+	// A fresh GuC has no translations from before this point.
+	mTlbDone = tlbSeqno;
+	gNumMediaEngines = count;
+	__atomic_store_n(&mCtOn, true, __ATOMIC_RELEASE);
+	xeTlbWordPublish();
+	if (gTlbLock) IOLockUnlock(gTlbLock);
+}
+
+void IntelXe::xeMediaUnpublish() {
+	if (gTlbLock) IOLockLock(gTlbLock);
+	__atomic_store_n(&mCtOn, false, __ATOMIC_RELEASE);
+	xeTlbWordPublish();
+	mHucOn = mSlpcOn = false;
+	if (gTlbLock) IOLockUnlock(gTlbLock);
 }
 
 static void costTlbDone(uint32_t seq);   // rb8cost
@@ -2467,8 +2490,7 @@ uint32_t xeGgttInvalidate(uint32_t gt) {
 		dgPut(gDgMisc, kDgGgttMmio, 0, 0, 0, 0, gt, 0, 0);   // catdiag
 		return 0;
 	}
-	const bool media = gDev->mediaOn();
-	if (gt && !media) {
+	if (gt && !gDev->mediaOn()) {
 		gDev->ggttInvalidateMmio(gt);   // a media GT whose GuC is being loaded: its MMIO path
 		dgPut(gDgMisc, kDgGgttMmio, 0, 0, 0, 0, gt, 0, 0);   // catdiag
 	}
@@ -2479,6 +2501,7 @@ uint32_t xeGgttInvalidate(uint32_t gt) {
 	gTlbIssueAt[seq & 63] = gTlbIssueNs;
 	uint32_t a[3] = {0x7000, seq, xeTlbInvalOp(kXeTlbInvalGuc)};   // XE_GUC_ACTION_TLB_INVALIDATION, the GGTT
 	const int err = gDev->guc(a, 3);
+	const bool media = gDev->mediaOn();
 	if (media) gDev->guc(a, 3, MEDIA_GT_GSI_OFFSET);
 	dgTlb(seq, a[2], 0, 0, 0, !err, media);   // catdiag
 	IOLockUnlock(gTlbLock);
@@ -3504,7 +3527,8 @@ static bool lrcAlloc(XeQueue *q, uint32_t len) {
 			return true;   // queueCreate writes all len bytes
 		}
 	}
-	q->lrc = gDev->allocSys(len, false);
+	q->lrcUc = q->eng && xeMediaUc(q->eng->gt, gXePlat->mediaVerx100);
+	q->lrc = gDev->allocSys(len, false, q->lrcUc);
 	if (!q->lrc) return false;
 	q->lrcCpu = static_cast<uint8_t *>(q->lrc->getBytesNoCopy());
 	IOLockLock(gResLock);
@@ -3537,18 +3561,21 @@ static void lrcFree(XeQueue *q) {
 
 static uint32_t *lrcRegs(XeQueue *q) { return reinterpret_cast<uint32_t *>(q->lrcCpu + ringSize + 0x1000); }
 
-// CPU writes of [p, p + len) done; the GPU or the GuC may read them after what follows (a tail register, an H2G):
-// system memory: cache lines out (clflush + mfence, the GPU reads system memory coherently only from memory here);
-// VRAM: xe_device_wmb (sfence + posted MMIO write), as xe_lrc_write_ring / h2g_write.
-static void lrcSync(XeQueue *q, const void *p, size_t len) {
-	if (q->lrcBlk) gDev->deviceWmb();
+// Order UC accesses directly. Cached system memory also needs writeback or invalidation.
+static void lrcSysSync(XeQueue *q, const void *p, size_t len) {
+	if (q->lrcUc) __sync_synchronize();
 	else flushRange(const_cast<void *>(p), len);
 }
 
-// Before a CPU read of what the GPU wrote into the LRC (context save, PPHWSP): system memory: the stale lines go;
-// VRAM: nothing to do, BAR2 reads are uncached and see the device's view.
+// Publish CPU writes before a tail register or H2G makes them visible to the GPU.
+static void lrcSync(XeQueue *q, const void *p, size_t len) {
+	if (q->lrcBlk) gDev->deviceWmb();
+	else lrcSysSync(q, p, len);
+}
+
+// BAR2 reads already see the device's view of the context save and PPHWSP.
 static void lrcReadPrep(XeQueue *q, const void *p, size_t len) {
-	if (!q->lrcBlk) flushRange(const_cast<void *>(p), len);
+	if (!q->lrcBlk) lrcSysSync(q, p, len);
 }
 
 static int lrcGgttMap(XeQueue *q, uint32_t *inval) {
@@ -4038,10 +4065,10 @@ static void ringCopy(XeQueue *q, const uint32_t *dw, uint32_t n) {
 	auto *ring = reinterpret_cast<uint32_t *>(q->lrcCpu);
 	const uint32_t start = q->tail / 4, room = ringSize / 4 - start, first = n < room ? n : room;
 	memcpy(ring + start, dw, first * 4);
-	if (!q->lrcBlk) flushRange(ring + start, first * 4);
+	if (!q->lrcBlk) lrcSysSync(q, ring + start, first * 4);
 	if (first < n) {
 		memcpy(ring, dw + first, (n - first) * 4);
-		if (!q->lrcBlk) flushRange(ring, (n - first) * 4);
+		if (!q->lrcBlk) lrcSysSync(q, ring, (n - first) * 4);
 	}
 	// VRAM: the ring contents are out before the tail that publishes them (xe_lrc_write_ring's xe_device_wmb)
 	if (q->lrcBlk) gDev->deviceWmb();
@@ -4550,6 +4577,7 @@ static int queueSubmitKernel(XeQueue *q, uint64_t batch, XeFence *out, const uin
 // Schedule disable (XE_GUC_ACTION_SCHED_CONTEXT_MODE_SET, runnable 0): the GuC preempts the context off its engine and
 // confirms with SCHED_CONTEXT_MODE_DONE (gGucState kSchedOff). Sent once per queue. gSchedLock.
 static void queueSchedOff(XeQueue *q) {
+	if (q->eng->gt && (q->mediaDetached || !gDev->mediaOn())) return;
 	if (q->schedOffSent) return;
 	q->schedOffSent = true;
 	gGucState[gtIdx(q->eng->gt)][q->gucId] = 0;
@@ -4561,6 +4589,7 @@ static void queueSchedOff(XeQueue *q) {
 // timeout, 1 us, so the schedule disable that follows takes a context that does not yield off the engine at once (an
 // engine reset) instead of after the 640 ms of init_policies. gSchedLock.
 static void queueMinPreempt(XeQueue *q) {
+	if (q->eng->gt && (q->mediaDetached || !gDev->mediaOn())) return;
 	uint32_t pol[4] = {0x100b, q->gucId, 0x2002u << 16 | 1, 1};
 	gDev->guc(pol, 4, q->eng->gt);
 }
@@ -5365,7 +5394,7 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 			// xe_guc_exec_queue_reset_trigger_cleanup -> guc_exec_queue_timedout_job: off the engine, then banned; a
 			// kernel queue the GuC had to reset means a GT reset (timeout_needs_gt_reset)
 			for (; bits; bits &= bits - 1)
-				if (XeQueue *q = gQueueByGuc[g][w * 32 + __builtin_ctz(bits)]) {
+				if (XeQueue *q = gQueueByGuc[g][w * 32 + (unsigned)__builtin_ctz(bits)]) {
 					char wh[48];
 					g2hLog("  guc_id %u%s reset by the GuC: %s (pid %d), class %u, seqno %u done %u%s\n", q->gucId,
 						g ? " media" : "", q->kernel ? "kernel" : q->name, q->pid, q->cls, q->submitted, seqnoOf(q->slot),
@@ -5767,20 +5796,27 @@ static void queueTeardown(XeQueue *q) {
 		return q->banned || q->vm->lr || (int32_t)(seqnoOf(q->slot) - q->submitted) >= 0;
 	});
 	IOLockLock(gSchedLock);
-	// guc_exec_queue_kill -> disable_scheduling(immediate): a queue that still has unfinished work after the 2 s (a hung
-	// application killed or quitting) is taken off the engine at once, not after the 640 ms preemption timeout
-	if (!q->schedOffSent && !q->banned && (int32_t)(seqnoOf(q->slot) - q->submitted) < 0) queueMinPreempt(q);
-	queueSchedOff(q);   // unless the watchdog already did
+	const bool detached = g == 1 && (q->mediaDetached || !gDev->mediaOn());
+	if (!detached) {
+		// Disable unfinished work immediately instead of waiting for the 640 ms preemption timeout.
+		if (!q->schedOffSent && !q->banned && (int32_t)(seqnoOf(q->slot) - q->submitted) < 0) queueMinPreempt(q);
+		queueSchedOff(q);   // unless the watchdog already did
+	}
 	gTdrWait[g][id] = 0;
 	IOLockUnlock(gSchedLock);
-	// 5 s for each confirmation, as guc_exec_queue_timedout_job and enable/disable_scheduling wait (HZ * 5): a context
-	// not confirmed off becomes a zombie and costs a GT reset, so a busy GuC is given Linux's time
-	bool off = !waitUntil(nullptr, (int64_t)(nowNs() + 5000000000ull), kWaitTeardown, [&] { return gGucState[g][id] & kSchedOff; });
-	bool dereg = false;
-	if (off) {
-		uint32_t d[2] = {0x4503, id};
-		gDev->guc(d, 2, q->eng->gt);
-		dereg = !waitUntil(nullptr, (int64_t)(nowNs() + 5000000000ull), kWaitTeardown, [&] { return gGucState[g][id] & kDeregDone; });
+	bool off, dereg;
+	if (detached) {
+		// No registration to disable. Keep the resources pinned if the old GuC may still use them.
+		off = dereg = !gDev->mediaQuiesceFailed();
+	} else {
+		// Allow 5 s for each confirmation before treating the context as a zombie.
+		off = !waitUntil(nullptr, (int64_t)(nowNs() + 5000000000ull), kWaitTeardown, [&] { return gGucState[g][id] & kSchedOff; });
+		dereg = false;
+		if (off) {
+			uint32_t d[2] = {0x4503, id};
+			gDev->guc(d, 2, q->eng->gt);
+			dereg = !waitUntil(nullptr, (int64_t)(nowNs() + 5000000000ull), kWaitTeardown, [&] { return gGucState[g][id] & kDeregDone; });
+		}
 	}
 	IOLockLock(gSchedLock);
 	gQueueByGuc[g][id] = nullptr;
@@ -7505,7 +7541,9 @@ static int deviceQuery(drm_xe_device_query *q) {
 	if (q->extensions || q->reserved[0] || q->reserved[1]) return EINVAL;   // xe_query_ioctl
 	switch (q->query) {
 		case DRM_XE_DEVICE_QUERY_ENGINES: {
-			struct { drm_xe_query_engines h; drm_xe_engine e[12]; } r = {};
+			struct Header { uint32_t num_engines, pad; };
+			static_assert(sizeof(Header) == sizeof(drm_xe_query_engines));
+			struct { Header h; drm_xe_engine e[12]; } r = {};
 			r.h.num_engines = gNumEngines;
 			for (uint32_t i = 0; i < gNumEngines; i++) r.e[i].instance = {gEngines[i].drmClass, gEngines[i].logical, 0, 0};
 			if (gVideoWanted && gDev->mediaUp())   // video decode engines on the media GT, gt_id 1
@@ -7517,7 +7555,9 @@ static int deviceQuery(drm_xe_device_query *q) {
 			// xe_query.c query_mem_regions: system memory used = GPU BOs in system memory (TTM TT usage); VRAM total =
 			// the usable size, used including the kernel's own reservation below vramUserStart.
 			// lnl: the VRAM region only on a device that has one (xeMemQueryRegions, xe_memregion.h): always on BMG
-			struct { drm_xe_query_mem_regions h; drm_xe_mem_region m[2]; } r = {};
+			struct Header { uint32_t num_mem_regions, pad; };
+			static_assert(sizeof(Header) == sizeof(drm_xe_query_mem_regions));
+			struct { Header h; drm_xe_mem_region m[2]; } r = {};
 			static_assert(sizeof(r) == sizeof(r.h) + 2 * sizeof(drm_xe_mem_region), "the answer below is sizeof(r) on BMG");
 			r.h.num_mem_regions = xeMemQueryRegions(gXePlat);
 			r.m[0] = {};
@@ -7540,7 +7580,9 @@ static int deviceQuery(drm_xe_device_query *q) {
 			return answer(q, &r, (uint32_t)(sizeof(r.h) + r.h.num_mem_regions * sizeof(drm_xe_mem_region)));
 		}
 		case DRM_XE_DEVICE_QUERY_CONFIG: {
-			struct { drm_xe_query_config h; uint64_t info[5]; } r = {};
+			struct Header { uint32_t num_params, pad; };
+			static_assert(sizeof(Header) == sizeof(drm_xe_query_config));
+			struct { Header h; uint64_t info[5]; } r = {};
 			r.h.num_params = 5;
 			r.info[DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID] = gDev->devId | (uint32_t)gDev->revId << 16;
 			// rb7j: + HAS_LOW_LATENCY (DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT -> SLPC_CTX_FREQ_REQ_IS_COMPUTE) and
@@ -7556,20 +7598,20 @@ static int deviceQuery(drm_xe_device_query *q) {
 			return answer(q, &r, sizeof(r));
 		}
 		case DRM_XE_DEVICE_QUERY_GT_LIST: {
-			struct { drm_xe_query_gt_list h; drm_xe_gt g[2]; } r = {};
+			struct Header { uint32_t num_gt, pad; };
+			static_assert(sizeof(Header) == sizeof(drm_xe_query_gt_list));
+			struct { Header h; drm_xe_gt g[2]; } r = {};
 			r.h.num_gt = 1;
 			r.g[0].type = DRM_XE_QUERY_GT_TYPE_MAIN;
 			r.g[0].reference_clock = gRefClock;
 			r.g[0].near_mem_regions = xePlatformNearMemRegions(gXePlat);   // VRAM (bit 1) on BMG, system memory on an iGPU
 			r.g[0].far_mem_regions = xePlatformFarMemRegions(gXePlat);
 			xeGtIp(r.g[0], gGraphicsGmd, gXePlat->graphicsVerx100);
-			if (gVideoWanted && gDev->mediaUp()) {   // the standalone media GT (xe_query.c query_gt_list), 13.01
+			if (gVideoWanted && gDev->mediaUp()) {   // the standalone media GT (xe_query.c query_gt_list)
 				r.g[1] = r.g[0];
 				r.g[1].type = DRM_XE_QUERY_GT_TYPE_MEDIA;
 				r.g[1].gt_id = 1;
-				r.g[1].ip_ver_major = gXePlat->mediaVerx100 / 100;
-				r.g[1].ip_ver_minor = gXePlat->mediaVerx100 % 100;
-				r.g[1].ip_ver_rev = 1;
+				xeGtIp(r.g[1], gMediaGmd, gXePlat->mediaVerx100, gXePlat->mediaVerx100 == 1301 ? 1 : 0);
 				r.h.num_gt = 2;
 			}
 			return answer(q, &r, (uint32_t)(sizeof(r.h) + r.h.num_gt * sizeof(drm_xe_gt)));
@@ -7579,11 +7621,13 @@ static int deviceQuery(drm_xe_device_query *q) {
 		case DRM_XE_DEVICE_QUERY_GT_TOPOLOGY: {
 			// calc_topo_query_size: geometry and compute DSS bitmaps (128 bits), L3 banks (64), EU per DSS (32 bits in
 			// an unsigned long bitmap: 8 bytes). Xe2 EUs are SIMD16.
+			struct MaskHeader { uint16_t gt_id, type; uint32_t num_bytes; };
+			static_assert(sizeof(MaskHeader) == sizeof(drm_xe_query_topology_mask));
 			struct __attribute__((packed)) {
-				drm_xe_query_topology_mask g; uint8_t gm[16];
-				drm_xe_query_topology_mask c; uint8_t cm[16];
-				drm_xe_query_topology_mask l; uint8_t lm[8];
-				drm_xe_query_topology_mask e; uint8_t em[8];
+				MaskHeader g; uint8_t gm[16];
+				MaskHeader c; uint8_t cm[16];
+				MaskHeader l; uint8_t lm[8];
+				MaskHeader e; uint8_t em[8];
 			} r = {};
 			r.g = {0, DRM_XE_TOPO_DSS_GEOMETRY, 16};
 			memcpy(r.gm, &gGeomDss, 4);
@@ -9634,6 +9678,7 @@ static void lrcSuspendSave() {
 	for (uint32_t k = 0; k < 2 * kMaxGucIds; k++) {
 		XeQueue *q = gQueueByGuc[k / kMaxGucIds][k % kMaxGucIds];
 		if (!q || !q->lrcBlk) continue;
+		if (q->eng->gt && (q->mediaDetached || gDev->mediaQuiesceFailed())) continue;
 		if (!q->lrcSave) q->lrcSave = static_cast<uint8_t *>(IOMalloc(q->lrcLen));
 		if (q->lrcSave) {
 			memcpy(q->lrcSave, q->lrcCpu, q->lrcLen);
@@ -9749,7 +9794,6 @@ int xeSuspend() {
 	IOLockLock(gDevLock);
 	boostSleep();   // slpcboost: a lease ends with the sleep
 	gDev->gpuSuspend();
-	gDev->mediaDown();
 	IOLockUnlock(gDevLock);
 	lrcSuspendSave();   // after the GuC soft reset: no context save can follow
 	return err;
@@ -9757,6 +9801,8 @@ int xeSuspend() {
 
 int xeResume() {
 	IOLockLock(gDevLock);
+	// A fresh GuC can release the old contexts, but cannot repair their LRC images.
+	const bool mediaLost = gDev->mediaQuiesceFailed();
 	int err = gDev->gpuResume();
 	IOLockUnlock(gDevLock);
 	gPmSt.resumes++;
@@ -9806,7 +9852,8 @@ int xeResume() {
 		const uint32_t g = k / kMaxGucIds, i = k % kMaxGucIds;
 		XeQueue *q = gQueueByGuc[g][i];
 		if (!q) continue;
-		if (g && !mediaBack) {
+		if (g && (mediaLost || !mediaBack || q->mediaDetached)) {
+			q->mediaDetached = true;
 			if (!q->banned) mediaBanned++;
 			queueBan(q);
 			continue;
@@ -11923,7 +11970,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			if (!len || len > 9) return EINVAL;
 			drm_xe_engine_class_instance eci, place[9];
 			if ((err = getUser(e->instances, &eci, sizeof(eci)))) return err;
-			if (eci.gt_id > 1 || (eci.gt_id && !gXePlat->isDgfx)) return EINVAL;   // xe_device_get_gt
+			if (!xeQueueGtValid(eci.engine_class, eci.gt_id, gXePlat->maxGtPerTile)) return EINVAL;
 			if (eci.engine_class == DRM_XE_ENGINE_CLASS_VM_BIND) {
 				if (e->width != 1 || e->num_placements != 1 || eci.engine_instance) return EINVAL;
 				if (!c->vms.get(e->vm_id)) return ENOENT;
@@ -11944,10 +11991,9 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				break;
 			}
 			if (e->width != 1) return EOPNOTSUPP;
-			const bool media = eci.engine_class == DRM_XE_ENGINE_CLASS_VIDEO_DECODE ||
-				eci.engine_class == DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE;
+			const bool media = xeQueueMediaClass(eci.engine_class);
 			uint32_t mask = 0;   // 0: the first placement alone
-			if (media && e->num_placements > 1) {
+			if (e->num_placements > 1) {
 				if ((err = getUser(e->instances, place, (size_t)len * sizeof(place[0])))) return err;
 				if (memcmp(&place[0], &eci, sizeof(eci))) return EINVAL;   // read twice: the first must not have changed
 				for (uint32_t i = 0; i < len; i++) {
@@ -11955,7 +12001,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					// up), same gt_id and class as the first; the mask is in logical ids (the uAPI's engine_instance)
 					if (place[i].gt_id != eci.gt_id || place[i].engine_class != eci.engine_class || place[i].engine_instance >= 32 ||
 						!engineFor(place[i].engine_class, place[i].engine_instance)) return EINVAL;
-					mask |= 1u << place[i].engine_instance;
+					if (media) mask |= 1u << place[i].engine_instance;
 				}
 				if (gVcsSingle) mask = 0;
 			}
@@ -12319,6 +12365,7 @@ void xeCoreFini() {
 			thread_call_free(*t);
 			*t = nullptr;
 		}
+	for (auto &ea : gEa) OSSafeReleaseNULL(ea.mem);
 	if (gSurf) IOFree(gSurf, kSurfEntries * sizeof(SurfEntry));
 	gSurf = nullptr;
 	while (XeUfAsync *e = gUfaHead) {   // rb8e: none once every client has closed; unwired all the same

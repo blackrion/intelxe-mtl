@@ -67,6 +67,8 @@ static inline bool xeSystemBoWC(const XePlatformDesc *d, bool requestedWC) {
 	return !d->isDgfx && requestedWC;
 }
 
+static constexpr uint32_t mAdsG = 0xb000000, mEaG = 0xc500000;
+
 // Half-open, page-rounded spans of linear firmware surfaces. Reject unknown layouts.
 struct XeGopSpan {
 	uint64_t start, end;
@@ -94,9 +96,14 @@ struct XeGopSpan {
 	}
 	bool overlaps(uint64_t lo, uint64_t hi) const { return start < hi && lo < end; }
 	bool bootstrap(const XeLrcLayout &l) const {
-		return overlaps(fwG, lrcG + ringSize + lrcSize) || overlaps(seqnoG, seqnoG + kSlots * 16) || overlaps(l.pool, l.end());
+		return overlaps(fwG, lrcG + ringSize + lrcSize) || overlaps(seqnoG, seqnoG + kSlots * 16) ||
+			overlaps(l.pool, l.end());
 	}
 };
+
+static inline bool xeMediaBootstrapOverlaps(const XeGopSpan &s) {
+	return s.overlaps(mAdsG, mEaG + 0x3000);
+}
 
 static inline uint32_t xePtIndex(uint64_t va, unsigned level) { return (va >> (12 + 9 * level)) & 511; }
 static inline uint64_t xePde(const XePlatformDesc *d, uint64_t addr) {
@@ -106,9 +113,10 @@ static inline uint64_t xePde(const XePlatformDesc *d, uint64_t addr) {
 static inline uint64_t xeNullLeaf(const XePlatformDesc *d, int level) {
 	return 3 | (1ull << 9) | (d->isDgfx ? (1ull << 11) | 16 : 24) | (level ? 128 : 0);
 }
-static inline uint64_t xeGgttSystemPte(uint32_t gfx, uint64_t pa) {
+static inline uint64_t xeGgttSystemPte(uint32_t gfx, uint64_t pa, bool uc = false) {
 	// xelpg_ggtt_pte_flags: XE_CACHE_WB is PAT 3 on MTL and PAT 2 on Xe2.
-	return pa | 1 | ((gfx >= 2000 ? 2ull : 3ull) << 52);
+	const uint64_t pat = gfx >= 2000 ? (uc ? 3 : 2) : (uc ? 2 : 3);
+	return pa | 1 | (pat << 52);
 }
 
 // pte_encode_pat_index: PAT0 bit 3, PAT1 bit 4, PAT2 bit 7 on a 4 KB PTE / bit 12 on a huge leaf, PAT3 62, PAT4 61

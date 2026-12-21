@@ -139,7 +139,7 @@ constexpr XePlatformDesc mtl(uint16_t gfx) {   // mtl_desc (MTL and ARL)
 	d.gscMinor = 1;
 	d.dmcFw = "i915/mtl_dmc.bin";   // display 14.00
 	d.testerBootArg = gfx ? "intelxe_allow_mtl" : nullptr;
-	d.missing = "Experimental GT0 only (-intelxe_allow_mtl for 7d55 only), display and GSC/HuC pending";
+	d.missing = "Experimental graphics and media GTs (-intelxe_allow_mtl for 7d55 only), GSC pending";
 	return mediaXelpmp(graphicsXelpg(d));
 }
 constexpr XePlatformDesc lnl() {   // lnl_desc

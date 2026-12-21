@@ -146,7 +146,7 @@ bool cvtMode(int hdisplay, int vdisplay, int vrefresh, bool reduced, bool interl
 	unsigned long long tmp;
 	if (!hdisplay || !vdisplay) return false;
 	if (!vrefresh) vrefresh = 60;
-	vfieldrate = interlaced ? vrefresh * 2 : vrefresh;
+	vfieldrate = (unsigned)(interlaced ? vrefresh * 2 : vrefresh);
 	hdisplay_rnd = hdisplay - (hdisplay % CVT_H_GRANULARITY);
 	hmargin = 0;
 	if (margins) { hmargin = hdisplay_rnd * CVT_MARGIN_PERCENTAGE / 1000; hmargin -= hmargin % CVT_H_GRANULARITY; }
@@ -204,7 +204,7 @@ bool cvtMode(int hdisplay, int vdisplay, int vrefresh, bool reduced, bool interl
 	tmp = (unsigned long long)m.htotal;
 	tmp *= HV_FACTOR * 1000;
 	tmp /= hperiod;
-	tmp -= m.clock % CVT_CLOCK_STEP;   // as Linux: clock is still 0 here, so nothing is taken off
+	tmp -= (unsigned long long)(m.clock % CVT_CLOCK_STEP);   // as Linux: clock is still 0 here, so nothing is taken off
 	m.clock = (int)tmp;
 	if (interlaced) { m.vtotal *= 2; m.flags |= kInterlace; }
 	m.flags |= reduced ? (kPHSync | kNVSync) : (kPVSync | kNHSync);
@@ -223,11 +223,11 @@ bool gtfModeComplex(int hdisplay, int vdisplay, int vrefresh, bool interlaced, i
 	const int GTF_M_PRIME = GTF_K * GTF_M / 256;
 	Mode m = {};
 	unsigned int hdisplay_rnd, vdisplay_rnd, vfieldrate_rqd;
-	int top_margin, bottom_margin, interlace;
+	unsigned top_margin, bottom_margin, interlace;
 	unsigned int hfreq_est;
 	int vsync_plus_bp;
 	unsigned int vtotal_lines;
-	int left_margin, right_margin;
+	unsigned left_margin, right_margin;
 	unsigned int total_active_pixels, ideal_duty_cycle, hblank, total_pixels, pixel_freq;
 	int hsync, hfront_porch, vodd_front_porch_lines;
 	unsigned int tmp1, tmp2;
@@ -237,7 +237,7 @@ bool gtfModeComplex(int hdisplay, int vdisplay, int vrefresh, bool interlaced, i
 	vdisplay_rnd = interlaced ? (unsigned int)vdisplay / 2 : (unsigned int)vdisplay;
 	vfieldrate_rqd = interlaced ? (unsigned int)vrefresh * 2 : (unsigned int)vrefresh;
 	top_margin = 0;
-	if (margins) top_margin = (int)((vdisplay_rnd * GTF_MARGIN_PERCENTAGE + 500) / 1000);
+	if (margins) top_margin = ((vdisplay_rnd * GTF_MARGIN_PERCENTAGE + 500) / 1000);
 	bottom_margin = top_margin;
 	interlace = interlaced ? 1 : 0;
 	tmp1 = (1000000 - MIN_VSYNC_PLUS_BP * vfieldrate_rqd) / 500;
@@ -245,12 +245,12 @@ bool gtfModeComplex(int hdisplay, int vdisplay, int vrefresh, bool interlaced, i
 	hfreq_est = (tmp2 * 1000 * vfieldrate_rqd) / tmp1;
 	vsync_plus_bp = (int)(MIN_VSYNC_PLUS_BP * hfreq_est / 1000);
 	vsync_plus_bp = (vsync_plus_bp + 500) / 1000;
-	vtotal_lines = vdisplay_rnd + top_margin + bottom_margin + vsync_plus_bp + GTF_MIN_V_PORCH;
-	if (margins) left_margin = (int)((hdisplay_rnd * GTF_MARGIN_PERCENTAGE + 500) / 1000);
+	vtotal_lines = vdisplay_rnd + top_margin + bottom_margin + (unsigned)vsync_plus_bp + GTF_MIN_V_PORCH;
+	if (margins) left_margin = ((hdisplay_rnd * GTF_MARGIN_PERCENTAGE + 500) / 1000);
 	else left_margin = 0;
 	right_margin = left_margin;
 	total_active_pixels = hdisplay_rnd + left_margin + right_margin;
-	ideal_duty_cycle = GTF_C_PRIME * 1000 - (GTF_M_PRIME * 1000000 / hfreq_est);
+	ideal_duty_cycle = (unsigned)(GTF_C_PRIME * 1000) - (unsigned)(GTF_M_PRIME * 1000000) / hfreq_est;
 	hblank = total_active_pixels * ideal_duty_cycle / (100000 - ideal_duty_cycle);
 	hblank = (hblank + GTF_CELL_GRAN) / (2 * GTF_CELL_GRAN);
 	hblank = hblank * 2 * GTF_CELL_GRAN;
@@ -365,14 +365,14 @@ void doInterlaceQuirk(Mode *m, const uint8_t *d)   // d: the 18-byte descriptor,
 bool modeDetailed(const uint8_t *d, Mode *out)
 {
 	const uint8_t *pt = d + 2;   // struct detailed_pixel_timing
-	const unsigned hactive = (pt[2] & 0xF0) << 4 | pt[0];
-	const unsigned vactive = (pt[5] & 0xF0) << 4 | pt[3];
-	const unsigned hblank = (pt[2] & 0x0F) << 8 | pt[1];
-	const unsigned vblank = (pt[5] & 0x0F) << 8 | pt[4];
-	const unsigned hsync_offset = (pt[9] & 0xC0) << 2 | pt[6];
-	const unsigned hsync_pulse_width = (pt[9] & 0x30) << 4 | pt[7];
-	const unsigned vsync_offset = (pt[9] & 0x0C) << 2 | pt[8] >> 4;
-	const unsigned vsync_pulse_width = (pt[9] & 0x03) << 4 | (pt[8] & 0x0F);
+	const unsigned hactive = (pt[2] & 0xF0u) << 4 | pt[0];
+	const unsigned vactive = (pt[5] & 0xF0u) << 4 | pt[3];
+	const unsigned hblank = (pt[2] & 0x0Fu) << 8 | pt[1];
+	const unsigned vblank = (pt[5] & 0x0Fu) << 8 | pt[4];
+	const unsigned hsync_offset = (pt[9] & 0xC0u) << 2 | pt[6];
+	const unsigned hsync_pulse_width = (pt[9] & 0x30u) << 4 | pt[7];
+	const unsigned vsync_offset = (pt[9] & 0x0Cu) << 2 | pt[8] >> 4;
+	const unsigned vsync_pulse_width = (pt[9] & 0x03u) << 4 | (pt[8] & 0x0F);
 	if (hactive < 64 || vactive < 64) return false;
 	if (pt[15] & kPtStereo) return false;
 	if (!hsync_pulse_width || !vsync_pulse_width) return false;
@@ -677,7 +677,7 @@ void addStandardModes(Probed &p, const Edid &e)   // drm_edid.c:3986 add_standar
 
 void addEstablishedModes(Probed &p, const Edid &e)   // drm_edid.c:3925 add_established_modes / 3890 drm_est3_modes
 {
-	const unsigned long est_bits = e.base[35] | (e.base[36] << 8) | ((e.base[37] & 0x80) << 9);
+	const unsigned long est_bits = (unsigned long)(e.base[35] | (e.base[36] << 8) | ((e.base[37] & 0x80) << 9));
 	for (int i = 0; i <= 16; i++)   // EDID_EST_TIMINGS 16
 		if (est_bits & (1ul << i)) p.add(fromTable(edid_est_modes[i]), kSrcEstablished);
 	if (e.revision() < 1) return;
@@ -892,7 +892,7 @@ int vrefresh(const Mode &m)
 	if (m.flags & kDblScan) den *= 2;
 	if (m.vscan > 1) den *= (unsigned)m.vscan;
 	num = (unsigned long long)m.clock * num * 1000;
-	den = (unsigned long long)m.htotal * m.vtotal * den;
+	den = (unsigned long long)m.htotal * (unsigned long long)m.vtotal * den;
 	return (int)((num + den / 2) / den);
 }
 
@@ -900,7 +900,7 @@ uint32_t refreshMilliHz(const Mode &m)
 {
 	if (m.htotal == 0 || m.vtotal == 0) return 0;
 	unsigned long long num = (unsigned long long)m.clock * 1000000ull * ((m.flags & kInterlace) ? 2 : 1);
-	unsigned long long den = (unsigned long long)m.htotal * m.vtotal * ((m.flags & kDblScan) ? 2 : 1) * (m.vscan > 1 ? m.vscan : 1);
+	unsigned long long den = (unsigned long long)m.htotal * (unsigned long long)m.vtotal * ((m.flags & kDblScan) ? 2 : 1) * (unsigned)(m.vscan > 1 ? m.vscan : 1);
 	return (uint32_t)((num + den / 2) / den);
 }
 

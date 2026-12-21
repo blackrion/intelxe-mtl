@@ -105,8 +105,11 @@ private:
 	uint32_t mH2gTail {0}, mG2hHead {0}, mFence {0};
 	uint32_t mVdbox {0}, mVebox {0};   // enabled physical instances (GT_VEBOX_VDBOX_DISABLE on the media GT)
 	bool mCtOn {false};
+	bool mQuiesceFailed {false};
+	void xeMediaPublish(uint32_t count);
+	void xeMediaUnpublish();
+	void mediaDown() { xeMediaUnpublish(); }
 public:
-	void mediaDown() { mCtOn = mHucOn = mSlpcOn = false; }   // after suspend: reloaded by mediaUp on next use
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
 	void sensorsSampleLocked(XeSensorsSample *x);
@@ -145,7 +148,7 @@ private:
 	int checkGop();
 	int ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt = 0, uint32_t *inval = nullptr);
 	int ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt = 0, bool uc = false, uint32_t *inval = nullptr);
-	IOBufferMemoryDescriptor *alloc(size_t len, bool contiguous);
+	IOBufferMemoryDescriptor *alloc(size_t len, bool contiguous, bool uc = false);
 	bool gucReset(uint32_t gt = 0);
 	int loadGuc(bool full, uint32_t gt = 0);
 	int mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32_t gt = 0);
@@ -246,10 +249,11 @@ public:
 	bool l2Flush();
 	bool ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt = 0);
 	void ggttInvalidateMmio(uint32_t gt) { ggttInvalidate(gt); }   // rb8d: for xeGgttInvalidate
-	IOBufferMemoryDescriptor *allocSys(size_t len, bool contiguous) { return alloc(len, contiguous); }
+	IOBufferMemoryDescriptor *allocSys(size_t len, bool contiguous, bool uc = false) { return alloc(len, contiguous, uc); }
 	bool fwOn(bool on) { return forcewake(on); }
 	// Media GT for video queues: loaded on first use (mediaUp), GT + VDBOX/VEBOX forcewake (mediaWake, counted).
-	bool mediaOn() { return mCtOn; }
+	bool mediaQuiesceFailed() const { return __atomic_load_n(&mQuiesceFailed, __ATOMIC_ACQUIRE); }
+	bool mediaOn() { return __atomic_load_n(&mCtOn, __ATOMIC_ACQUIRE); }
 	bool hucRunning() { return mHucOn; }
 	uint32_t hucVer {0};   // CSS sw_version of the uploaded HuC (major 23:16, minor 15:8, patch 7:0)
 	bool mediaUp();
@@ -321,14 +325,14 @@ extern int gDeferAsync;
 // Media GuC objects, past the Xe2 LRC pool (0x2000000 + 4096 slots x 32 KB = 0xa000000): ADS (+9 MB private data), CT,
 // misc (VCS0/VCS2/VECS0/VECS1 HWSPs, test target, zeroed golden contexts for the video and video-enhance classes,
 // xe_gt_lrc_size 8 KB each on Xe2), test LRCs (VCS0, VCS2).
-static constexpr uint32_t mAdsG = 0xb000000, mCtG = 0xc000000, mMiscG = 0xc100000, mLrcG = 0xc200000;
+static constexpr uint32_t mCtG = 0xc000000, mMiscG = 0xc100000, mLrcG = 0xc200000;
 static constexpr uint32_t mTargetOff = 0x4000, mGoldenVcsOff = 0x6000, mGoldenVecsOff = 0x8000, mMiscSize = 0xa000;
 static constexpr uint32_t MED_GUC_HOST_INTERRUPT = 0x190304, MED_VF_SW_FLAG0 = 0x190310;   // absolute (>= 0x40000)
-// Media SLPC shared data (8 KB) and the HuC image (whole xe/bmg_huc.bin, GSC CPD layout, ~572 KB).
+// Media SLPC shared data (8 KB) and the HuC image (whole firmware file, GSC CPD layout, ~572 KB).
 static constexpr uint32_t mSlpcG = 0xc300000, mHucG = 0xc400000;
 // engact: the GuC engine activity buffers (12 KB each: metadata page, activity data), primary after its SLPC page
 // (0x1580000, 8 KB), media after the HuC image
-static constexpr uint32_t eaG = 0x1590000, mEaG = 0xc500000;
+static constexpr uint32_t eaG = 0x1590000;
 static_assert(seqnoG + kSlots * 16 <= xeLayout(2001).pool && xeLayout(2001).end() <= umG &&
 	umG + kUmBytes <= mAdsG && mEaG + 0x3000 <= xeLayout(1270).pool, "GGTT pools");
 static constexpr uint32_t HUC_KERNEL_LOAD_INFO = 0xc1dc;   // HUC_LOAD_SUCCESSFUL bit 0 (media GT: +0x380000)

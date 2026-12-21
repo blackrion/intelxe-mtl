@@ -17,7 +17,7 @@ image below. A missing image only makes stage 3 report it.
 MacKernelSDK (https://github.com/acidanthera/MacKernelSDK, APSL-2.0) is a build dependency and is not vendored: pass
 --sdk, set MACKERNELSDK, or clone it to <repo>/external/MacKernelSDK.
 
-Meteor Lake requires i915/mtl_guc_70.bin pinned by probe-guc.sha256, also with --no-probe-guc.
+Meteor Lake requires i915/mtl_guc_70.bin pinned by probe-guc.sha256 and i915/mtl_huc_gsc.bin (HuC 8.5.4), also with --no-probe-guc.
 The Battlemage GuC firmware is built in from bmg_guc_70.bin (linux-firmware xe/bmg_guc_70.bin) and the HuC firmware from
 bmg_huc.bin (xe/bmg_huc.bin, HuC 8.2.10, GSC CPD layout), both checked by sha256. They are Intel's redistributable
 binaries under LICENSE.xe and are not in git: run firmware/fetch.sh first (or pass --firmware DIR).
@@ -30,6 +30,8 @@ FBDIR=HERE.parent/'IntelXeFB'                    # kernel/IntelXeFB
 VER=(REPO/'VERSION').read_text().strip()       # the release that last rebuilt the kext
 GUC='bmg_guc_70.bin'
 GUC_SHA='de81c75f46a127c33cd59f604d800e9ffc7ed3495967ba0d8767cd6985ab398b'  # GuC 70.72.1
+MTL_HUC='mtl_huc_gsc.bin'
+MTL_HUC_SHA='3ea23f39e946122d1446565d1a07c0866bf3e3c8819b43134925371d877ca4cd'
 HUC='bmg_huc.bin'
 HUC_SHA='747452aa8c4ed7760c68a80f3d913eafde9304d6f4db481e3f2aebb0a818bf15'  # HuC 8.2.10
 # BMG-G31 (Arc Pro B70; xe_platform.cpp kIdsBMGG31): not supported, so not in the IOPCIMatch of the supported cards. Both
@@ -67,7 +69,9 @@ def main():
    w=line.split()
    if len(w)==3 and not line.startswith('#'): pins[Path(w[1]).name]=(w[0],w[2])
   mtl='mtl_guc_70.bin'
-  for fwname,sha,name,inc in ((mtl,pins[mtl][0],'kMtlGucFw','mtl_guc_fw.inc'),(GUC,GUC_SHA,'kGucFw','guc_fw.inc'),(HUC,HUC_SHA,'kHucFw','huc_fw.inc')):
+  for fwname,sha,name,inc in ((mtl,pins[mtl][0],'kMtlGucFw','mtl_guc_fw.inc'),
+                              (MTL_HUC,MTL_HUC_SHA,'kMtlHucFw','mtl_huc_fw.inc'),
+                              (GUC,GUC_SHA,'kGucFw','guc_fw.inc'),(HUC,HUC_SHA,'kHucFw','huc_fw.inc')):
    src=a.firmware.resolve()/fwname
    if not src.is_file(): sys.exit(f'{src} is missing: run firmware/fetch.sh first')
    fw=src.read_bytes()

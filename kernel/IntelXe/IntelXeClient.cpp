@@ -179,7 +179,7 @@ IOReturn IOAccelIntelXeClient::clientMemoryForType(UInt32 type, IOOptionBits *op
 	IOMemoryDescriptor *m = s ? xeClientMemory(s, type, &wc, &why) : nullptr;
 	if (s) xeClientLeave(s);
 	if (!m) return why;
-	if (wc) *options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+	if (wc) *options = (*options & ~(IOOptionBits)kIOMapCacheMask) | kIOMapWriteCombineCache;
 	if (type == (1u << 30) - 1) *options |= kIOMapReadOnly;   // INTELXE_CAP_STATUS_PAGE: every client reads, nobody writes
 	*memory = m;
 	return kIOReturnSuccess;

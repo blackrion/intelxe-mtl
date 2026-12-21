@@ -25,11 +25,11 @@ static inline uint64_t xeL3Mask(uint32_t gfx, uint32_t fuse3, uint32_t fuse4) {
 		if (nodes & (1u << i)) mask |= pattern << (4 * i);
 	return mask;
 }
-static inline void xeGtIp(drm_xe_gt &gt, uint32_t gmd, uint32_t fallback) {
+static inline void xeGtIp(drm_xe_gt &gt, uint32_t gmd, uint32_t fallback, uint16_t fallbackRev = 0) {
 	const bool valid = (gmd >> 22) && gmd != ~0u;
 	gt.ip_ver_major = valid ? gmd >> 22 : (uint16_t)(fallback / 100);
 	gt.ip_ver_minor = valid ? (gmd >> 14) & 255 : fallback % 100;
-	gt.ip_ver_rev = valid ? gmd & 63 : 0;
+	gt.ip_ver_rev = valid ? gmd & 63 : fallbackRev;
 }
 static inline uint64_t xeConfigHints(uint32_t gfx) {
 	return gfx >= 2000 ? DRM_XE_QUERY_CONFIG_FLAG_HAS_NO_COMPRESSION_HINT |

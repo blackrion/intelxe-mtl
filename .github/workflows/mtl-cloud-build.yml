@@ -16,15 +16,22 @@ permissions:
 
 jobs:
   build-mtl-stack:
-    runs-on: macos-26-intel
-    timeout-minutes: 90
+    runs-on: macos-15
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Inspect runner environment
+      - name: Select Xcode 26 SDK and inspect runner environment
         run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          XCODE26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$XCODE26" ]; then
+            echo "Selecting $XCODE26"
+            sudo xcode-select -s "$XCODE26/Contents/Developer"
+          fi
           sw_vers
           uname -a
           xcodebuild -version
@@ -36,9 +43,11 @@ jobs:
           /usr/bin/arch -x86_64 /usr/bin/true && echo "Rosetta: available" || echo "Rosetta: unavailable"
 
       - name: Install build dependencies (Homebrew + Python + Rust x86_64)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           set -euo pipefail
-          brew update
           brew install meson ninja pkg-config glslang spirv-llvm-translator spirv-tools
 
           SPIRV_PREFIX="$(brew --prefix spirv-llvm-translator)"

@@ -183,6 +183,31 @@ jobs:
           ninja -C "$MESA_SRC/build" src/intel/vulkan/libvulkan_intel.dylib
           file "$MESA_SRC/build/src/intel/vulkan/libvulkan_intel.dylib"
 
+      - name: Fetch verified air-runtime from upstream IntelXe v0.1.8 release
+        run: |
+          set -euo pipefail
+          mkdir -p external build/nullmoth
+          ZIP="external/intel-gpu-macos-driver-0.1.8-tahoe.zip"
+          URL="https://github.com/yusufklncc/intel-gpu-macos-driver/releases/download/v0.1.8/intel-gpu-macos-driver-0.1.8-tahoe.zip"
+          SHA="0e7d2d85851ad48e8164227ba1e0054f683847ba606bbdfc869c117ccd5ddcf3"
+          curl -fSL -o "$ZIP" "$URL"
+          GOT="$(shasum -a 256 "$ZIP" | cut -d' ' -f1)"
+          [ "$GOT" = "$SHA" ] || { echo "SHA256 mismatch: $GOT"; exit 1; }
+          TMP="$(mktemp -d)"
+          unzip -q "$ZIP" -d "$TMP"
+          AR_BIN="$(find "$TMP" -type d -path '*/Contents/MacOS/air-runtime' | head -n 1)"
+          AR_LIC="$(find "$TMP" -type d -path '*/Contents/Resources/air-runtime' | head -n 1)"
+          [ -n "$AR_BIN" ] && [ -f "$AR_BIN/libLLVM.dylib" ] || { echo "air-runtime/libLLVM.dylib not found in release zip"; exit 1; }
+          rm -rf build/nullmoth/air-runtime build/nullmoth/air-runtime-licenses
+          cp -R "$AR_BIN" build/nullmoth/air-runtime
+          if [ -n "$AR_LIC" ]; then
+            cp -R "$AR_LIC" build/nullmoth/air-runtime-licenses
+          else
+            mkdir -p build/nullmoth/air-runtime-licenses
+          fi
+          rm -rf "$TMP"
+          file build/nullmoth/air-runtime/libLLVM.dylib
+
       - name: Build NullMoth stack (translator, plugin, NMXAccel, NMXAGDC, ICD, tests)
         env:
           TARGET_MACOS: "26"

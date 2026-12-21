@@ -226,6 +226,8 @@ if want tests || [ "$WHAT" = all ]; then
   hostcheck fetchorder_check "$REPO/user/tests/metal/fetchorder_check.c"
   hostcheck fetchorder_test "$NM/plugin/tests/fetchorder_test.c"
   hostcheck fetchorder_diff "$NM/plugin/tests/fetchorder_diff.c"
+  # The UMA policy uses Vulkan memory flags and needs no Vulkan loader.
+  CPATH="${MESA_INCLUDE:-$REPO/external/Vulkan-Headers/include}${CPATH:+:$CPATH}" hostcheck uma_test "$REPO/user/tests/plugin/uma_test.c"
   # the per-command-buffer implicit IOSurface sync list (plugin/nvmtl_isync_list.h): 64 inline, then the heap
   hostcheck isync_test "$NM/plugin/tests/isync_test.c"
   # host check of the plugin's non-throwing path conversion (plugin/nvmtl_fspath.h): empty, NUL, lone surrogate, too long

@@ -1036,11 +1036,12 @@ static void nvmtl_submission_copy_one(__unsafe_unretained id resource, BOOL writ
     if (k == kBuf || (k != kTex && [resource isKindOfClass:kBuf])) buffer = resource;
     else if (k == kTex || [resource isKindOfClass:kTex]) {
         NVMTLTexture *texture = resource;
-        if (writtenOnly && texture->_usage != MTLTextureUsageUnknown &&
-            !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) return;
         buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
+        // A blit can write even a shader-read-only view. Invalidate after the fence.
+        if (writtenOnly && !(buffer && buffer->_b.noncoherent) && texture->_usage != MTLTextureUsageUnknown &&
+            !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) return;
     }
-    if (!buffer || (!buffer->_hostPtr && !buffer->_shadow.map)) return;
+    if (!buffer || (!buffer->_hostPtr && !buffer->_shadow.map && !buffer->_b.noncoherent)) return;
     if (__atomic_load_n(&buffer->_cpStamp, __ATOMIC_RELAXED) == stamp) return;
     __atomic_store_n(&buffer->_cpStamp, stamp, __ATOMIC_RELAXED);
     if (!*copies) *copies = [NSMutableArray new];
@@ -1068,7 +1069,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     // backings once, but refresh their bytes only when it actually submits.
     part->copyInputs = nvmtl_submission_copies(part->resources, NO);
     for (NVMTLBuffer *buffer in part->copyInputs) {
-        if (buffer->_hostPtr) { part->hasHostCopies = YES; break; }
+        if (buffer->_hostPtr || buffer->_b.noncoherent) { part->hasHostCopies = YES; break; }
     }
     part->copyInputsPrepared = YES;
 }

@@ -111,6 +111,7 @@ static int gNvAccelArmed = 0;
 // first sees this accelerator. Off: -intelxe_noaccel (and safe mode): registered at start, nothing armed, as before.
 // nmxearlyreg=1 registers at start even with arming on (WindowServer then gets no B580 device until it restarts).
 class NVAccel;
+static bool gNmxUMA; // Same singleton as NVAccel::gAccel and the scan-out slots.
 static int gNmxAuto = 0;        // this boot arms on its own
 static int gNmxAutoState = 0;   // 1 waiting for IntelXeFB, 2 arming, 3 armed, -1 held by IntelXeFB, -2 no device control, -3 arm failed, -4 no framebuffer
 static void nmxAutoArm(NVAccel *a);
@@ -1186,6 +1187,7 @@ public:
                      pci->configRead16(0x00), pci->configRead16(0x02));
                 return false;
             }
+            gNmxUMA = pci->configRead16(0) == 0x8086 && pci->configRead16(2) == 0x7d55;
             ALOG("NMXGPU drives %04x:%04x - starting", pci->configRead16(0x00), pci->configRead16(0x02));
         }
 #else
@@ -1223,7 +1225,8 @@ public:
             {
                 char d[8]; int early = 0;
                 IOPCIDevice *pd = OSDynamicCast(IOPCIDevice, provider);
-                gNmxAuto = pd && pd->configRead16(0x00) == 0x8086 && !intelxeBootArg("NMXAccel", "-intelxe_noaccel", d, sizeof d) &&
+                // MTL stays headless until IntelXeFB matches it. Keep Metal available to apps.
+                gNmxAuto = !gNmxUMA && pd && pd->configRead16(0x00) == 0x8086 && !intelxeBootArg("NMXAccel", "-intelxe_noaccel", d, sizeof d) &&
                            !PE_parse_boot_argn("-x", d, sizeof d);
                 PE_parse_boot_argn("nmxearlyreg", &early, sizeof early);
                 if (gNmxAuto) {
@@ -1248,12 +1251,12 @@ public:
                     autoNote("waiting for IntelXeFB (registered at start; debug.nmxaccelfb reads 1 while the arm is pending)");
                     registerOnce("start");
                 } else {
-                    setProperty("NMXAutoArm", "off (-intelxe_noaccel, safe mode or not a B580)");
+                    setProperty("NMXAutoArm", gNmxUMA ? "off (headless MTL)" : "off (-intelxe_noaccel, safe mode or not Intel)");
                     registerOnce("start");
 #ifdef NMX_NOMETAL_FALLBACK
                     // WindowServer is refused from the start here; the other GPU's accelerator may still be starting, so
                     // decide after 20 s (chosen: the iGPU accelerator and WindowServer's first start are both earlier)
-                    if ((fNoMetalCall = thread_call_allocate(&NVAccel::noMetalFire, this))) {
+                    if (!gNmxUMA && (fNoMetalCall = thread_call_allocate(&NVAccel::noMetalFire, this))) {
                         uint64_t when = 0; clock_interval_to_deadline(20, kSecondScale, &when);
                         thread_call_enter1_delayed(fNoMetalCall, (thread_call_param_t)"auto-arm off", when);
                     }
@@ -2801,7 +2804,7 @@ static void nmxSvHotForget(void *entry)
 static IOReturn nmxIntelXeCall(const char *fn, void *p1);
 static int nmxSVAdoptPending(NVVidMemory *vm)
 {
-    if (!gNmxSVPend.sid) return 0;
+    if (gNmxUMA || !gNmxSVPend.sid) return 0;
     const unsigned long long want = *(const volatile unsigned long long *)((const unsigned char *)vm + 0x40);
     IntelXeSurfAdopt a; bzero(&a, sizeof a);
     a.version = INTELXE_SV_KABI_VERSION; a.sid = gNmxSVPend.sid; a.plane = gNmxSVPend.plane;
@@ -2876,6 +2879,7 @@ static void *nmxSVRoot()
 // "nmxSurfVram" / "nmxSurfDirty" (IntelXe.kext's SURFACE_VRAM / SURFACE_DIRTY ioctls, called without any IntelXe lock)
 static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
 {
+    if (gNmxUMA) return kIOReturnUnsupported;
     if (!p || p->version != INTELXE_SV_KABI_VERSION) return kIOReturnBadArgument;
     p->entry = nullptr; p->status = NMX_SV_OFF;
     NVAccel *a = NVAccel::gAccel;
@@ -3413,7 +3417,7 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head)
     return false;
 }
 
-static unsigned nvVaAllocLogged, nvVaMapLogged;
+static unsigned nvVaAllocLogged;
 
 #ifdef NMX_ACCEL
 // AMD/Intel: nothing behind this accelerator maps memory for the GPU (the plugin's Vulkan driver keeps its own address
@@ -3723,7 +3727,7 @@ static volatile unsigned char *nvAccelResCpu(IOAccelResource2 *res, unsigned *w,
 static unsigned nvCopyRectsLogged = 0;
 bool nvAccelCopyRects(IOAccelResource2 *dst, IOAccelResource2 *src, const void *rects, unsigned n)
 {
-    unsigned dw, dh, dp, sw, sh, sp;
+    unsigned dw = 0, dh = 0, dp = 0, sw = 0, sh = 0, sp = 0;
     volatile unsigned char *d = dst ? nvAccelResCpu(dst, &dw, &dh, &dp) : nullptr;
     volatile unsigned char *s = src ? nvAccelResCpu(src, &sw, &sh, &sp) : nullptr;
     if (!d || !s || !rects || dp < 4 || sp < 4) {
@@ -4059,6 +4063,7 @@ static void nmxScanUnbindOwner(void *owner)
 static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, uint64_t va, uint64_t size, unsigned w, unsigned h,
                           unsigned pitch, uint32_t *ggttOut)
 {
+    if (gNmxUMA) return kNmxScOff;
     NVAccel *a = NVAccel::gAccel;
     IOLock *l = nmxScanLock();
     if (!a || !l || !sid) return kNmxScBad;
@@ -4297,7 +4302,7 @@ static IOReturn nmxNewIntelXeClient(IOService *accel, IOService *pci, task_t own
     IntelXeNewClient r = { 1, type, owningTask, securityID, accel, nullptr };
     IOReturn ret = nmxIntelXeCall("intelxeNewClient", &r);
     if (ret != kIOReturnSuccess || !r.client) {
-        NMXLOG("xe client for the B580: IntelXe.kext refused (0x%x)", ret);
+        NMXLOG("Intel Xe client: IntelXe.kext refused (0x%x)", ret);
         return ret != kIOReturnSuccess ? ret : kIOReturnNoResources;
     }
     *handler = r.client;
@@ -4708,6 +4713,7 @@ static int nmxaccel_flip_sysctl SYSCTL_HANDLER_ARGS
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
     if (v != 0 && v != 1) return EINVAL;
+    if (gNmxUMA && v) return ENOTSUP;
     gNmxFlip = v;
     return 0;
 }
@@ -5001,7 +5007,7 @@ static void nmxAutoArm(NVAccel *a)
     // swaps, no flips, one frame at a time - the stage-1 arm of intelxe-accel.sh
     const bool safe = gfb && gfb->getProperty("IntelXeFBAccelSafe") == kOSBooleanTrue;
     gSurfGpuOn = !safe && nmxSetting("nmxasync", "nmx-async", 1) ? 1 : 0;
-    gNmxFlip = gSurfGpuOn && nmxSetting("nmxflip", "nmx-flip", 1) ? 1 : 0;
+    gNmxFlip = !gNmxUMA && gSurfGpuOn && nmxSetting("nmxflip", "nmx-flip", 1) ? 1 : 0;
     // One frame per head by default again (boot-arg nmxdepth=2 or NVRAM nmx-depth=2: one more queued). With two, a frame
     // queued behind one in flight counts as complete early, WindowServer gets the previous surface back while its scan-out
     // buffer is still on the panel, and the next frame is copied into the buffer being scanned: tearing on moving edges,

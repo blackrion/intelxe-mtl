@@ -17,6 +17,8 @@
 #include <math.h>
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
+#include <sys/sysctl.h>
+#include "nvmtl_uma.h"
 #include "nvmtl_vk.h"
 #include "nvmtl_fetch_order.h"
 #include "nvmtl_plock.h"
@@ -128,6 +130,8 @@ static int g_host_query_reset, g_occlusion_precise;
 static int g_atomic64_buffer, g_atomic64_shared;
 static int g_coop_matrix, g_float16, g_vulkan_memory_model, g_vulkan_memory_device_scope, g_storage16, g_uniform_storage16;
 static int g_bindless;
+static bool g_integrated, g_noncoherent_host;
+int nvmtl_vk_is_integrated(void) { return g_integrated; }
 static VkPhysicalDeviceMemoryProperties g_memp;
 static uint32_t g_qfam = UINT32_MAX;
 static uint32_t g_timestamp_bits;
@@ -171,6 +175,7 @@ static uint64_t g_budget_delta;
 static int g_budget_stale;
 static void nvmtl_vk_budget_charge(uint64_t bytes)
 {
+    if (g_integrated) return;
     g_budget_delta += (bytes + 65535ull) & ~65535ull;
 }
 static uint64_t g_vram_bytes, g_sys_bytes, g_spilled;
@@ -214,7 +219,7 @@ void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, siz
 #define INSTANCE_FNS(X) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceFeatures) \
     X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceMemoryProperties2) X(vkGetPhysicalDeviceProperties2) X(vkCreateDevice) X(vkGetDeviceProcAddr)
 #define DEVICE_FNS(X) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) \
-    X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
+    X(vkBindBufferMemory) X(vkFlushMappedMemoryRanges) X(vkInvalidateMappedMemoryRanges) X(vkMapMemory) X(vkUnmapMemory) X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
     X(vkCreateImageView) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
     X(vkDestroyPipeline) X(vkDestroyRenderPass) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdPushConstants) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) \
     X(vkCmdBeginRenderPass) X(vkCmdBindPipeline) X(vkCmdDraw) X(vkCmdEndRenderPass) X(vkEndCommandBuffer) \
@@ -939,6 +944,7 @@ static int nvmtl_vk_initialize(void)
     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
     VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(g_pdev, &pp);
     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
+    g_integrated = nvmtl_unified(pp.deviceType);
     g_lim = pp.limits;
     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };
       VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm };
@@ -947,6 +953,9 @@ static int nvmtl_vk_initialize(void)
             g_lim.maxImageArrayLayers, g_lim.maxComputeSharedMemorySize, g_lim.maxComputeWorkGroupSize[0], g_lim.maxComputeWorkGroupSize[1],
             g_lim.maxComputeWorkGroupSize[2], g_lim.maxComputeWorkGroupInvocations, g_sm_count); }
     pvkGetPhysicalDeviceMemoryProperties(g_pdev, &g_memp);
+    if (g_integrated)
+        for (uint32_t i = 0; i < g_memp.memoryTypeCount; ++i)
+            if (nvmtl_needs_sync(g_memp.memoryTypes[i].propertyFlags)) g_noncoherent_host = true;
 
     uint32_t qn = 0; pvkGetPhysicalDeviceQueueFamilyProperties(g_pdev, &qn, NULL);
     VkQueueFamilyProperties qf[16]; if (qn > 16) qn = 16; pvkGetPhysicalDeviceQueueFamilyProperties(g_pdev, &qn, qf);
@@ -1461,13 +1470,8 @@ void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t
 
 static int memtype(uint32_t bits, VkMemoryPropertyFlags want)
 {
-    if (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-        for (uint32_t i = 0; i < g_memp.memoryTypeCount; i++)
-            if ((bits & (1u << i)) && (g_memp.memoryTypes[i].propertyFlags & want) == want
-                && !(g_memp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return (int)i;
-    for (uint32_t i = 0; i < g_memp.memoryTypeCount; i++)
-        if ((bits & (1u << i)) && (g_memp.memoryTypes[i].propertyFlags & want) == want) return (int)i;
-    return -1;
+    return nvmtl_memory_type(&g_memp, bits, g_integrated,
+                             want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? NVMTL_COHERENT : NVMTL_PRIVATE);
 }
 
 /* VRAM for a Private/Managed buffer. ANV on Xe2 lists a compressed DEVICE_LOCAL type first (flat CCS); a linear image never
@@ -1477,6 +1481,7 @@ static int memtype(uint32_t bits, VkMemoryPropertyFlags want)
 static uint32_t g_linear_types;   /* memory types a linear image may use: never a compressed (Xe2 flat CCS) type */
 static int nvmtl_vk_buffer_vram_type(uint32_t bits)
 {
+    if (g_integrated) return memtype(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     static int ccs = -1; static uint32_t linear;
     if (ccs < 0) {
         const char *e = getenv("NVMTL_BUFFER_CCS");
@@ -1512,6 +1517,7 @@ static int bar1_on(void)
    whatever the Shared policy (bar1_on) says, within the same BAR budget */
 static int bar1_memtype_for(uint32_t bits, VkDeviceSize size, int force)
 {
+    if (!nvmtl_use_vram(g_integrated)) return -1;
     if (!force) {
         if (g_bar1_off) return -1;
         if (!bar1_on()) { g_bar1_off = 1; return -1; }
@@ -1690,6 +1696,7 @@ void nvmtl_vk_res3_stats(uint64_t out[6]) { out[0] = g_res3_made; out[1] = g_res
     out[4] = g_res3_off_b >> 20; out[5] = g_res3_on_b >> 20; }
 static int nvmtl_vk_sparse_on(void)
 {
+    if (!nvmtl_use_vram(g_integrated)) return 0;
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("NVMTL_NO_SPARSE_BUF"), *r = getenv("NVMTL_NO_RES2");
@@ -1720,9 +1727,7 @@ static int nvmtl_vk_sparse_bind(VkBuffer b, int unbind_first, VkDeviceMemory mem
 }
 static int nvmtl_vk_sysmem_type(uint32_t bits)
 {
-    for (uint32_t k = 0; k < g_memp.memoryTypeCount; k++)
-        if ((bits & (1u << k)) && !(g_memp.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return (int)k;
-    return -1;
+    return nvmtl_memory_type(&g_memp, bits, g_integrated, NVMTL_SYSMEM);
 }
 static int nvmtl_vk_buffer_create_sparse(size_t size, nvk_buffer *out)
 {
@@ -1741,7 +1746,7 @@ static int nvmtl_vk_buffer_create_sparse(size_t size, nvk_buffer *out)
     VkDeviceMemory m = VK_NULL_HANDLE; VkResult ar = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (!sys) { int mt = nvmtl_vk_buffer_vram_type(mr.memoryTypeBits);
                 if (mt >= 0) { mai.memoryTypeIndex = (uint32_t)mt; ar = pvkAllocateMemory(g_dev, &mai, NULL, &m); } }
-    if (ar != VK_SUCCESS) { int mt = nvmtl_vk_sysmem_type(mr.memoryTypeBits); sys = 1;
+    if (!g_integrated && ar != VK_SUCCESS) { int mt = nvmtl_vk_sysmem_type(mr.memoryTypeBits); sys = 1;
                             if (mt >= 0) { mai.memoryTypeIndex = (uint32_t)mt; ar = pvkAllocateMemory(g_dev, &mai, NULL, &m); } }
     if (ar != VK_SUCCESS || nvmtl_vk_sparse_bind(b, 0, m, mr.size)) {
         if (m) pvkFreeMemory(g_dev, m, NULL);
@@ -1780,13 +1785,17 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
 {
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out); out->size = size;
+    // Only Metal resources participate in submission-time cache maintenance.
+    // Keep non-coherent mappings out of pools so whole-allocation sync is safe.
+    const int mapped = host_visible == NVMTL_UMA_MAPPED && g_noncoherent_host;
+    if (host_visible == NVMTL_UMA_MAPPED) host_visible = 1;
     if (host_visible == 2 && size <= NVMTL_POOL_MAX && vpool_on() && pool_buffer_create_in(1, size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
-    if (host_visible && host_visible != 3 && size <= NVMTL_POOL_MAX && pool_buffer_create(size, out) == 0) return 0;
+    if (!mapped && host_visible && host_visible != 3 && size <= NVMTL_POOL_MAX && pool_buffer_create(size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
     if (!host_visible && size < NVMTL_PPOOL_MAX && ppool_on() && pool_buffer_create_in(2, size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
-    if (host_visible != 3 && bpark_take(size, host_visible, out) == 0) return 0;
+    if (!mapped && host_visible != 3 && bpark_take(size, host_visible, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
     if (!host_visible && size >= (1u << 20) && nvmtl_vk_sparse_on() && nvmtl_vk_buffer_create_sparse(size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
@@ -1797,8 +1806,10 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
     VKCK(nvmtl_opaque_CreateBuffer(g_dev, &bci, NULL, &out->buf), "vkCreateBuffer");
     VkMemoryRequirements mr; pvkGetBufferMemoryRequirements(g_dev, out->buf, &mr);
-    int mt = host_visible ? memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                          : nvmtl_vk_buffer_vram_type(mr.memoryTypeBits);
+    int mt;
+    if (mapped) mt = nvmtl_memory_type(&g_memp, mr.memoryTypeBits, g_integrated, NVMTL_MAPPED);
+    else if (host_visible) mt = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    else mt = nvmtl_vk_buffer_vram_type(mr.memoryTypeBits);
     if (mt < 0) { nvlog("vk: no memory type for buffer (host_visible=%d)", host_visible); return -1; }
     if ((host_visible == 2 && size > NVMTL_POOL_MAX) || host_visible == 3) { int bt = bar1_memtype_for(mr.memoryTypeBits, mr.size, host_visible == 3); if (bt >= 0) {
         VkMemoryAllocateFlagsInfo bf = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
@@ -1821,7 +1832,7 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
     VkMemoryAllocateFlagsInfo mafi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,
                                        VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &mafi, mr.size, (uint32_t)mt };
-    if (!host_visible) {
+    if (!host_visible && !g_integrated) {
         uint64_t bbud = 0, bused = 0, bfree = 0; int bmeas = 0;
         int bgate = nvmtl_vk_vram_wall(mr.size, &bfree, &bbud, &bused, &bmeas);
         VkResult br = bgate ? VK_ERROR_OUT_OF_DEVICE_MEMORY
@@ -1841,6 +1852,7 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
             return -1;
         }
     } else VKCK(nvmtl_opaque_AllocateMemory(g_dev, &mai, NULL, &out->mem), "vkAllocateMemory(buffer)");
+    out->noncoherent = mapped && nvmtl_needs_sync(g_memp.memoryTypes[mt].propertyFlags);
     out->alloc = mr.size; out->mtype1 = (uint32_t)mt + 1;
     if (!host_visible) nvmtl_vk_budget_charge(mr.size);
     VKCK(pvkBindBufferMemory(g_dev, out->buf, out->mem, 0), "vkBindBufferMemory");
@@ -1857,6 +1869,15 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
         nvlog("vk: buffers (host_visible=%d) take memory type %d flags 0x%x heap %u", host_visible, mt,
               g_memp.memoryTypes[mt].propertyFlags, g_memp.memoryTypes[mt].heapIndex); } }
     return 0;
+}
+
+void nvmtl_vk_sync_mapping(const nvk_buffer *b, int invalidate)
+{
+    if (!b->noncoherent) return;
+    VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, b->mem, 0, VK_WHOLE_SIZE };
+    VkResult r = invalidate ? pvkInvalidateMappedMemoryRanges(g_dev, 1, &range)
+                            : pvkFlushMappedMemoryRanges(g_dev, 1, &range);
+    if (r != VK_SUCCESS) nvlog("vk: mapped buffer %s failed (%d)", invalidate ? "invalidate" : "flush", r);
 }
 
 size_t nvmtl_vk_host_import_align(void) { return g_host_align; }
@@ -2291,7 +2312,7 @@ int nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bp
 }
 int nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out)
 {
-    return nvmtl_vk_image_create_typed(w, h, vkfmt, bpp, a8, mips, storage, 2, 1, out);
+    return nvmtl_vk_image_create_typed(w, h, vkfmt, bpp, a8, mips, storage, 2, 1, 0, out);
 }
 uint64_t nvmtl_vk_vram_bytes(void)
 {
@@ -2336,6 +2357,7 @@ static __thread int t_in_reclaim;
 static uint64_t g_res1_calls, g_res1_credit, g_res1_seen_free, g_res1_admit;
 static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out)
 {
+    if (g_integrated) return 0;
     uint64_t fv = 0, bd = 0, us = 0; int ms = 0;
     int gate = nvmtl_vk_vram_wall0(want, &fv, &bd, &us, &ms);
     if (fv > g_res1_seen_free) { uint64_t up = fv - g_res1_seen_free; g_res1_credit = g_res1_credit > up ? g_res1_credit - up : 0; }
@@ -2380,6 +2402,7 @@ static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_
 }
 static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out)
 {
+    if (!nvmtl_use_vram(g_integrated)) return 0;
     uint64_t bud = 0, used = 0;
     int measured = nvmtl_vk_vram_budget(&bud, &used);
     uint64_t card = nvmtl_vk_vram_bytes();
@@ -2399,9 +2422,23 @@ static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud
     if (measured_out) *measured_out = measured;
     return gate;
 }
+uint64_t nvmtl_vk_dedicated_bytes(void)
+{
+    return nvmtl_dedicated(g_integrated, nvmtl_vk_vram_bytes());
+}
+
 uint64_t nvmtl_vk_working_set(void)
 {
     uint64_t b = 0, u = 0; if (nvmtl_vk_init()) return 2ull << 30;
+    if (g_integrated) {
+        uint64_t ram = 0;
+        size_t n = sizeof ram;
+        if (sysctlbyname("hw.memsize", &ram, &n, NULL, 0)) {
+            long pages = nvmtl_sysconf(_SC_PHYS_PAGES);
+            if (pages > 0) ram = (uint64_t)pages * getpagesize();
+        }
+        return nvmtl_uma_budget(ram, nvmtl_vk_vram_bytes());
+    }
     { static int res2 = -1; if (res2 < 0) { const char *e = getenv("NVMTL_NO_RES2"), *w = getenv("NVMTL_RES2_WS");
           res2 = !(w && w[0] == '0') && g_sparse && !(e && e[0] == '1'); }
       if (res2 && nvmtl_vk_vram_bytes()) return nvmtl_vk_vram_bytes(); }
@@ -2433,6 +2470,7 @@ static uint64_t nvmtl_vk_ws_reserve(void)
 uint64_t nvmtl_vk_recommended_working_set(void)
 {
     uint64_t limit = nvmtl_vk_working_set();
+    if (g_integrated) return limit;
     const uint64_t card = nvmtl_vk_vram_bytes();
     /* Intel (ANV): the formula above keeps back NVMTL_VRAM_NONIMAGE, 2.6 GB that NVK spent outside images on the cards
        upstream measured; ANV has no such pool, and an Arc B580 (11.2 GB to Vulkan) answered 5.1 GB, so games sized their
@@ -2480,13 +2518,18 @@ static void nvmtl_vk_image_census(void)
               (unsigned long long)(nvmtl_vk_vram_bytes() >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(used >> 20), m ? "measured" : "estimated",
               nvmtl_tex_objs_live(), nvmtl_tex_objs_released()); }
 }
-static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem, const char *what)
+static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem, int cpu_access, const char *what)
 {
     *sysmem = 0;
-    int mt = memtype(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    int mt = g_integrated && cpu_access ? nvmtl_vk_sysmem_type(mr->memoryTypeBits) : -1;
+    if (mt < 0) mt = memtype(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) { nvlog("vk: no device-local memory type for the %s image", what); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr->size, (uint32_t)mt };
     uint64_t bud = 0, used = 0, freev = 0; int measured = 0;
+    if (g_integrated) {
+        *sysmem = 1;
+        return pvkAllocateMemory(g_dev, &mai, NULL, mem);
+    }
     int gate = nvmtl_vk_vram_wall(mr->size, &freev, &bud, &used, &measured);
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (!gate) r = pvkAllocateMemory(g_dev, &mai, NULL, mem);
@@ -2526,10 +2569,10 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
     }
     return r;
 }
-static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem, const char *what)
+static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem, int cpu_access, const char *what)
 {
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, what);
+    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, cpu_access, what);
     if (result == VK_SUCCESS) {
         *out = memory;
         if (!*sysmem) nvmtl_vk_budget_charge(mr->size);
@@ -2559,20 +2602,20 @@ static void nvmtl_commit_image(nvk_image *image)
     nvmtl_vk_image_census();
 }
 
-static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out);
+static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, int cpu_access, nvk_image *out);
 int nvmtl_vk_image_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, nvk_image *out)
 {
-    return nvmtl_vk_image_create_ms_full(w, h, vkfmt, bpp, samples, 4, 1, out);
+    return nvmtl_vk_image_create_ms_full(w, h, vkfmt, bpp, samples, 4, 1, 0, out);
 }
-int nvmtl_vk_image_create_ms_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+int nvmtl_vk_image_create_ms_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, int cpu_access, nvk_image *out)
 {
     nvk_image pending = {0};
-    int result = nvmtl_vk_image_create_ms_lifetime_body(w, h, vkfmt, bpp, samples, mtl_type, layers, &pending);
+    int result = nvmtl_vk_image_create_ms_lifetime_body(w, h, vkfmt, bpp, samples, mtl_type, layers, cpu_access, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
     else { nvmtl_commit_image(&pending); *out = pending; }
     return result;
 }
-static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, int cpu_access, nvk_image *out)
 {
     if (!w || !h || !layers || (mtl_type != 4 && mtl_type != 8) || (mtl_type == 4 && layers != 1)) return -1;
     if (samples != 2 && samples != 4 && samples != 8) { nvlog("image_create: sampleCount %u is not carried (2, 4, 8)", samples); return -1; }
@@ -2584,7 +2627,7 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(ms)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample"), "vkAllocateMemory(ms)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, cpu_access, "multisample"), "vkAllocateMemory(ms)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(ms)");
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
@@ -2593,11 +2636,11 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
     nvlog("image_create: %ux%u %u-sample colour target", w, h, samples);
     return 0;
 }
-static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
-int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int cpu_access, nvk_image *out);
+int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int cpu_access, nvk_image *out)
 {
     nvk_image pending = {0};
-    int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending);
+    int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, cpu_access, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
     else { nvmtl_commit_image(&pending); *out = pending; }
     return result;
@@ -2625,7 +2668,7 @@ static int nvmtl_storage_view_needed(uint32_t format, int requested, int native_
     const uint32_t twin = nvmtl_storage_view_twin(format);
     return !off && requested && !native_storage && !a8 && !compressed && twin && nvmtl_vk_format_is_storage(twin);
 }
-static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int cpu_access, nvk_image *out)
 {
     if (!layers || (mtl_type < 2 && h != 1) || mtl_type == 4 || mtl_type > 7
         || ((mtl_type == 0 || mtl_type == 2) && layers != 1) || (mtl_type == 5 && layers != 6) || (mtl_type == 6 && layers % 6)) {
@@ -2649,7 +2692,7 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour"), "vkAllocateMemory(image)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, cpu_access, "colour"), "vkAllocateMemory(image)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory");
     VkComponentMapping swz = nvmtl_a8_mapping(a8);
@@ -2665,7 +2708,6 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     { static int said; if (viewStorage && !said++) nvlog("image: an sRGB texture asked for ShaderWrite keeps storage for its UNORM views (format %u; NVMTL_NO_SRGB_VIEW_STORAGE=1 off)", vkfmt); }
     return 0;
 }
-#include <sys/sysctl.h>
 /* A GPU with no display of its own (laptops whose screen is on the Intel or AMD GPU; the kernel sets
    debug.nvaccel_headless) hands frames to that GPU's WindowServer, which reads an IOSurface from system memory and
    cannot page our VRAM copy off. Apple's two-GPU Macs copy the discrete GPU's frames the same way. So on such a GPU,
@@ -2687,6 +2729,7 @@ static int nvmtl_gpu_headless(void)
 uint32_t g_anv_level;
 int nvmtl_vk_anv_vram(void)
 {
+    if (!nvmtl_use_vram(g_integrated)) return 0;
     static int prereq = -1, on, said = -1;
     static uint64_t next;
     static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
@@ -2721,6 +2764,7 @@ int nvmtl_vk_anv_vram(void)
 }
 int nvmtl_vk_surface_share_on(void)
 {
+    if (!nvmtl_use_vram(g_integrated)) return 0;
     static int on = -1;
     static const char *e;
     if (on < 0) {
@@ -2855,6 +2899,7 @@ int nvmtl_vk_scanout_buffer(size_t size, nvk_buffer *out, uint64_t *va, int visi
 {
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out); *va = 0;
+    if (g_integrated) return -1;
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
@@ -3742,7 +3787,7 @@ static int ensure_descriptors_locked(void)
         g_dummyStex.view = NULL;
     }
     // 939b6b5: the 2D-array storage dummy for the heap's storage binding (not needed with null descriptors)
-    if (!g_null_desc && (nvmtl_vk_image_create_typed(1, 1, VK_FORMAT_R8G8B8A8_UNORM, 4, 0, 1, 1, 3, 1, &g_dummyStexArray) || !g_dummyStexArray.storage)) {
+    if (!g_null_desc && (nvmtl_vk_image_create_typed(1, 1, VK_FORMAT_R8G8B8A8_UNORM, 4, 0, 1, 1, 3, 1, 0, &g_dummyStexArray) || !g_dummyStexArray.storage)) {
         nvlog("vk: NO 2D-array storage dummy (RGBA8 storage refused) - heap slots keep the 2D storage dummy");
         if (g_dummyStexArray.img) nvmtl_vk_image_destroy(&g_dummyStexArray);
         memset(&g_dummyStexArray, 0, sizeof g_dummyStexArray);
@@ -5822,20 +5867,20 @@ int nvmtl_vk_depth_create(uint32_t w, uint32_t h, nvk_image *out)
 int nvmtl_vk_depth_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_image *out)
 { return nvmtl_vk_depth_create_ms(w, h, vkfmt, aspect, 1, out); }
 int nvmtl_vk_depth_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, nvk_image *out)
-{ return nvmtl_vk_depth_create_full(w, h, vkfmt, aspect, samples, samples > 1 ? 4u : 2u, 1u, 1u, out); }
+{ return nvmtl_vk_depth_create_full(w, h, vkfmt, aspect, samples, samples > 1 ? 4u : 2u, 1u, 1u, 0, out); }
 static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type,
-                               uint32_t layers, uint32_t mips, nvk_image *out);
+                               uint32_t layers, uint32_t mips, int cpu_access, nvk_image *out);
 int nvmtl_vk_depth_create_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type,
-                               uint32_t layers, uint32_t mips, nvk_image *out)
+                               uint32_t layers, uint32_t mips, int cpu_access, nvk_image *out)
 {
     nvk_image pending = {0};
-    int result = nvmtl_vk_depth_create_full_lifetime_body(w, h, vkfmt, aspect, samples, mtl_type, layers, mips, &pending);
+    int result = nvmtl_vk_depth_create_full_lifetime_body(w, h, vkfmt, aspect, samples, mtl_type, layers, mips, cpu_access, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
     else { nvmtl_commit_image(&pending); *out = pending; }
     return result;
 }
 static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type,
-                               uint32_t layers, uint32_t mips, nvk_image *out)
+                               uint32_t layers, uint32_t mips, int cpu_access, nvk_image *out)
 {
     if (nvmtl_vk_init()) return -1;
     if (!layers) layers = 1;
@@ -5853,7 +5898,7 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(depth)");
     out->usage = (uint32_t)ici.usage;
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth"), "vkAllocateMemory(depth)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, cpu_access, "depth"), "vkAllocateMemory(depth)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(depth)");
     VkImageViewType vt = out->mtl_type == 3 || out->mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : out->mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE
@@ -9166,6 +9211,11 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint64_t sA = nvmtl_perf_now();
     const uint32_t wseq = nvmtl_keep_on() ? nvmtl_wit_record(c) : 0;
     if (!c->in_rp) nvmtl_gpt_end(c->cb, who);
+    // Direct transfers submit here too. Make writes available before post-fence host invalidation.
+    if (g_noncoherent_host && !c->in_rp) {
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
     VkResult result = pvkEndCommandBuffer(c->cb);
     const uint64_t sB = nvmtl_perf_now();
     if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
@@ -9417,7 +9467,7 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
 void nvmtl_vk_buffer_retire(nvk_buffer *b)
 {
     if (g_state != 1 || !b || !b->buf) return;
-    if (!bpark_on() || b->pool || b->placed || b->imported || b->moff || !b->mem || !b->alloc || b->alloc > NVMTL_BUFPARK_MAX1) {
+    if (b->noncoherent || !bpark_on() || b->pool || b->placed || b->imported || b->moff || !b->mem || !b->alloc || b->alloc > NVMTL_BUFPARK_MAX1) {
         nvmtl_vk_buffer_destroy(b); return; }
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b->size;
@@ -9475,6 +9525,7 @@ void nvmtl_vk_res1_stats(uint64_t out[6]) { out[0] = g_res1_off; out[1] = g_res1
     out[3] = g_res1_off_b >> 20; out[4] = g_res1_on_b >> 20; out[5] = g_res1_calls; }
 int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
 {
+    if (g_integrated) return 1;
     if (g_state != 1 || !i || !i->img || i->placed || !i->usage || i->vfl || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
         || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
     nvmtl_vk_image_upload_barrier(i);   // migrating the image recreates its memory: drain a pending upload first
@@ -9555,6 +9606,7 @@ int nvmtl_vk_mig_batch_end(void)
 }
 int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_out)
 {
+    if (!nvmtl_use_vram(g_integrated)) return 1;
     if (g_state != 1 || !i || !i->img || i->placed || !i->usage || i->vfl || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
         || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
     if (!to_sysmem == !i->sysmem) return 1;
@@ -9626,6 +9678,7 @@ fail:
 
 int nvmtl_vk_buffer_migrate(nvk_buffer *b, int to_sysmem)
 {
+    if (!nvmtl_use_vram(g_integrated)) return 1;
     if (g_state != 1 || !b || !b->sparse || !b->buf || !b->mem) return -1;
     if (!to_sysmem == !b->sysmem) return 1;
     VkMemoryRequirements mr; pvkGetBufferMemoryRequirements(g_dev, (VkBuffer)b->buf, &mr);
@@ -11851,7 +11904,7 @@ static int nvmtl_vk_heap_create_body(size_t size, int host_visible, nvk_heap *ou
       int hgate = host_visible ? 0 : nvmtl_vk_vram_wall(size, &hfree, &hbud, &hused, &hmeas);
       VkResult r_ = hgate ? VK_ERROR_OUT_OF_DEVICE_MEMORY : pvkAllocateMemory(g_dev, &mai, NULL, &mem);
       if (r_ == VK_SUCCESS && !host_visible) nvmtl_vk_budget_charge(size);
-      if (r_ == VK_ERROR_OUT_OF_DEVICE_MEMORY && !host_visible) {
+      if (!g_integrated && r_ == VK_ERROR_OUT_OF_DEVICE_MEMORY && !host_visible) {
           int mt2 = -1; for (uint32_t i = 0; i < g_memp.memoryTypeCount; i++) if ((bits & (1u << i)) && !(g_memp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt2 = (int)i; break; }
           if (mt2 >= 0) { mai.memoryTypeIndex = (uint32_t)mt2; r_ = pvkAllocateMemory(g_dev, &mai, NULL, &mem); mt = mt2;
               if (r_ == VK_SUCCESS) { g_heap_vram_refused++;
@@ -12060,6 +12113,7 @@ typedef struct pool_block {
 int nvmtl_vk_buffer_map_is_vram(const nvk_buffer *b)
 {
     if (!b) return 1;
+    if (g_integrated) return 0;
     if (b->bar1) return 1;
     if (b->pool && ((const pool_block *)b->pool)->vram) return 1;
     if (b->mtype1 && b->mtype1 <= g_memp.memoryTypeCount && (g_memp.memoryTypes[b->mtype1 - 1].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
@@ -12149,6 +12203,7 @@ static void pool_block_give(pool_block *blk, size_t off, size_t len)
 }
 static int vpool_on(void)
 {
+    if (!nvmtl_use_vram(g_integrated)) return 0;
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_SHARED_POOL_VRAM"); on = !(e && e[0] == '0');
         if (!on) nvlog("vk: small Shared buffers stay in the system-RAM pool (NVMTL_SHARED_POOL_VRAM=0)"); }

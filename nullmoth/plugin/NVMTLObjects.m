@@ -365,6 +365,7 @@ static uint64_t nvmtl_purge_reclaim(uint64_t need) {
 }
 extern uint64_t (*nvmtl_reclaim_hook)(uint64_t need);
 static int nvmtl_res1_on(void) {
+    if (nvmtl_vk_is_integrated()) return 0;
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_NO_PURGE_RECLAIM"); on = !(e && e[0] == '1');
         nvlog("residency (res1): purge under VRAM pressure %s (NVMTL_NO_PURGE_RECLAIM=%s)", on ? "ON" : "OFF", e ? e : "unset"); }
@@ -420,6 +421,7 @@ static void nvmtl_grave_put(const nvk_image *old) {
 }
 static int gRes2On = -1; static uint64_t gRes2Cold, gRes2Hot, gRes2Margin;
 static int nvmtl_res2_on(void) {
+    if (nvmtl_vk_is_integrated()) return 0;
     if (gRes2On < 0) {
         const char *e = getenv("NVMTL_NO_RES2"), *c = getenv("NVMTL_RES2_COLD"), *h = getenv("NVMTL_RES2_HOT"), *m = getenv("NVMTL_RES2_MARGIN_MB");
         gRes2Cold = c && *c ? strtoull(c, NULL, 10) : 600;
@@ -448,6 +450,7 @@ static void nvmtl_res2_pressure(uint64_t want) {
     nvmtl_res2_kick(1);
 }
 static void nvmtl_res2_note_use(NVMTLTexture *t) {
+    if (nvmtl_vk_is_integrated()) return;
     __atomic_store_n(&t->_lastUse, atomic_load(&gRes2Tick), __ATOMIC_RELAXED);
     if (!__atomic_load_n(&t->_lruReg, __ATOMIC_ACQUIRE)) {
         int z = 0;
@@ -573,6 +576,7 @@ static BOOL nvmtl_res3_movable(NVMTLBuffer *b) {
         && !b->_b.pool && !b->_b.placed && !b->_b.imported && !b->_b.bar1 && !b->_b.moff;
 }
 static void nvmtl_res3_note_use(NVMTLBuffer *b) {
+    if (nvmtl_vk_is_integrated()) return;
     __atomic_store_n(&b->_lastUse, atomic_load(&gRes2Tick), __ATOMIC_RELAXED);
     if (!b->_b.sparse) return;
     if (!__atomic_load_n(&b->_lruReg, __ATOMIC_ACQUIRE)) {
@@ -691,6 +695,7 @@ static void nvmtl_res2_pass(void) {
 }
 
 static void nvmtl_purge_track(id r, MTLPurgeableState s) {
+    if (nvmtl_vk_is_integrated()) return;
     if (s != MTLPurgeableStateVolatile && s != MTLPurgeableStateEmpty && s != MTLPurgeableStateNonVolatile) return;
     os_unfair_lock_lock(&gPurgeLock);
     if (s == MTLPurgeableStateNonVolatile) { [gPurgeVol removeObject:r]; }
@@ -1068,7 +1073,7 @@ static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOO
             // blits that decode and encode sRGB, so a kernel writes linear values and the texture ends up sRGB-encoded,
             // as a write to an sRGB texture does on Apple GPUs (Blender's edit-mode overlay wrote RGBA8Unorm_sRGB).
             const int srgb = nvmtl_vk_srgb_format(im->fmt);
-            if (nvmtl_vk_image_create_typed(im->w, im->h, srgb ? 97u : im->fmt, srgb ? 8u : im->bpp, 0, 1, 1, 2, 1, &t->_stTwin) || !t->_stTwin.storage) {
+            if (nvmtl_vk_image_create_typed(im->w, im->h, srgb ? 97u : im->fmt, srgb ? 8u : im->bpp, 0, 1, 1, 2, 1, 0, &t->_stTwin) || !t->_stTwin.storage) {
                 if (t->_stTwin.img) nvmtl_vk_image_destroy(&t->_stTwin);
                 memset(&t->_stTwin, 0, sizeof t->_stTwin);
                 nvlog("storage twin: VkFormat %u %ux%u cannot be a storage image in optimal tiling either - shader writes to it are LOST", im->fmt, im->w, im->h);
@@ -1774,6 +1779,7 @@ static void nvmtl_scanbuf_release(nvmtl_scanbuf *b) {
 }
 static unsigned long long g_scanout_copies, g_scanout_binds;
 static bool nvmtl_scanout_on(void) {
+    if (nvmtl_vk_is_integrated()) return false;
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_SCANOUT"); const bool ws = getprogname() && !strcmp(getprogname(), "WindowServer");
         on = !(e && e[0] == '0') && ws && nvmtl_vk_vendor() == 0x8086;
@@ -2316,10 +2322,18 @@ int nvmtl_y422_blit_refused(id tex, const char *what) {
     for (NSUInteger y = 0; y < r.size.height; y++)
         memcpy((uint8_t *)bytes + y * row, (const uint8_t *)_y422Raw.bytes + (size_t)(r.origin.y + y) * rb + (size_t)r.origin.x * 2u, span);
 }
+// Direct image transfers bypass command-buffer resource tracking, including for texture views.
+static void nvmtl_sync_texture_backing(NVMTLTexture *t, int invalidate) {
+    NVMTLBuffer *buf = t->_backBuf ?: (t->_parent ? t->_parent->_backBuf : nil);
+    if (!buf || !buf->_b.noncoherent) return;
+    if (invalidate) nvmtl_vk_image_upload_barrier([t nvi]);
+    nvmtl_vk_sync_mapping(&buf->_b, invalidate);
+}
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("getBytes: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"getBytes"]) [self nvmtlY422Get:region into:bytes bytesPerRow:row]; return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    nvmtl_sync_texture_backing(self, 0);
     [self nvmtlSurfaceIn];
     nvmtl_census("getBytes", (uint32_t)region.size.width, (uint32_t)region.size.height, _surf != NULL);
     if (nvmtl_vk_image_read_region_level_layer(_q, [self nvi], (uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
@@ -2335,6 +2349,7 @@ int nvmtl_y422_blit_refused(id tex, const char *what) {
         if (!src || region.origin.x > _i.w || region.size.width > _i.w - region.origin.x) { nvlog("getBytes: texture buffer is not CPU-visible or the region is outside it"); return; }
         memcpy(bytes, src + _backOff + region.origin.x * _i.bpp, region.size.width * _i.bpp); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    nvmtl_sync_texture_backing(self, 0);
     [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
     NSUInteger per = img ? img : row * region.size.height; int rc = 0;
@@ -2396,11 +2411,12 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
             (unsigned long)region.size.height, (unsigned long)region.origin.x, (unsigned long)region.origin.y, (unsigned long)level, (unsigned long)row,
             [self nvi]->w, [self nvi]->h, nvmtl_surf_id(self), nz, nn); }
       g_trace_mute = was; }
+    nvmtl_sync_texture_backing(self, 0);
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, 0)) [self nvmtlSurfaceIn];
     if (nvmtl_vk_image_write_region_level_layer(_q, [self nvi], (const uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                 (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
         nvlog("replaceRegion: upload FAILED");
-    else { [self nvmtlSurfaceOut]; nvmtl_mip_autofill(self, bytes, row, region, level); }
+    else { nvmtl_sync_texture_backing(self, 1); [self nvmtlSurfaceOut]; nvmtl_mip_autofill(self, bytes, row, region, level); }
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
@@ -2413,6 +2429,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         if (bb.storageMode == MTLStorageModeManaged) [bb didModifyRange:NSMakeRange(at, len)];
         return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    nvmtl_sync_texture_backing(self, 0);
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
     if (!vol && (region.size.depth > 1 || region.origin.z)) { nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z); return; }
@@ -2421,7 +2438,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         rc = nvmtl_vk_image_write_region_level_layer(_q, im, (const uint8_t *)bytes + zi * per, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                      (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
     if (rc) nvlog("replaceRegion:slice: upload FAILED");
-    else { [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level); }
+    else { nvmtl_sync_texture_backing(self, 1); [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level); }
 }
 // A view of a texture buffer is another texel-buffer view of the same bytes. Apple's GL asks for one whenever a buffer
 // texture is sampled through a sampler of another type (Minecraft 26's R8Sint/R32Float buffer textures), every draw
@@ -3845,7 +3862,7 @@ static void nvmtl_heap_pin_take(NSArray *members, NSMutableArray **own, NSMutabl
             NVMTLTexture *texture = resource;
             buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
         }
-        if (buffer && (buffer->_hostPtr || buffer->_shadow.map)) [copies addObject:resource];
+        if (buffer && (buffer->_hostPtr || buffer->_shadow.map || buffer->_b.noncoherent)) [copies addObject:resource];
     }
     atomic_fetch_add(&gHeapPinRefsTaken, members.count - skipped); atomic_fetch_add(&gHeapPinRefsSkipped, skipped);
 }
@@ -9005,6 +9022,7 @@ static uint64_t nvmtl_align16(uint64_t v) { return (v + 15) & ~15ull; }
 
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 {
+    if (b && b->_b.noncoherent) { nvmtl_vk_sync_mapping(&b->_b, 0); return; }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
     const uint64_t t0 = nvmtl_perf_now();
     memcpy(b->_b.map, b->_hostPtr, b->_hostLen);
@@ -9013,6 +9031,7 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
 {
+    if (b && b->_b.noncoherent) { nvmtl_vk_sync_mapping(&b->_b, 1); return; }
     if (b && b->_shadow.map) {
         if (b->_syncOut) { b->_syncOut = 0; __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE);
             if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_b.size)) nvlog("commit: managed sync-out of %zu bytes FAILED", b->_b.size); }

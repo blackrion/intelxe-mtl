@@ -48,7 +48,7 @@ static void nvbt(const char *tag, int *count, int max);
     // the VRAM copy the same shapes take 1.9 ms and 0.4 ms (clatom). NVMTL_MANAGED_MIRROR_MIN=<bytes>: the old floor.
     static long long mirror_min = -1;
     if (mirror_min < 0) { const char *e = getenv("NVMTL_MANAGED_MIRROR_MIN"); mirror_min = (e && *e) ? atoll(e) : 0; }
-    if (sm == MTLStorageModeManaged && (long long)a1 >= mirror_min && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+    if (!nvmtl_vk_is_integrated() && sm == MTLStorageModeManaged && (long long)a1 >= mirror_min && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
             [b didModifyRange:NSMakeRange(0, a1)];
             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }

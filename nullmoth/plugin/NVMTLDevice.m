@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
+#include "nvmtl_uma.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -1190,6 +1191,10 @@ static NSString *nvmtl_device_marketing_name(void) {
 
 static void nvmtl_zero_new_buffer(NVMTLBuffer *b, NSUInteger len);
 static __thread int gZeroSkip;
+static int nvmtl_cpu_storage(MTLStorageMode mode)
+{
+    return mode == MTLStorageModeShared || mode == MTLStorageModeManaged;
+}
 // NVMTL_MANAGED_SYSMEM=1: a Managed buffer lives in mapped system memory (no VRAM copy + shadow pair). This was a bare
 // getenv() on every call, so any value - "0" included - switched it on, nothing said whether it had, and a release
 // plugin forgets the variable unless the process also sets NVMTL_PROCESS_ENV=1 (or the conf file sets it), which made a
@@ -1211,18 +1216,21 @@ static int nvmtl_managed_sysmem(void)
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
     b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
-    int hv = (b->_storage == MTLStorageModeShared) || (b->_storage == MTLStorageModeManaged && nvmtl_managed_sysmem());
-    if (b->_storage == MTLStorageModeManaged && hv) {
+    const int integrated = nvmtl_vk_is_integrated();
+    const int managed = b->_storage == MTLStorageModeManaged;
+    const int placement = nvmtl_buffer_placement(integrated, b->_storage == MTLStorageModeShared, managed,
+                                                  managed && !integrated && nvmtl_managed_sysmem());
+    if (managed && placement && !integrated) {
         static _Atomic int said;
         if (!atomic_exchange(&said, 1)) nvlog("buffers: first Managed buffer (%lu bytes) placed in system memory by NVMTL_MANAGED_SYSMEM=1", (unsigned long)len);
     }
-    if (nvmtl_vk_buffer_create(len, (hv && b->_storage == MTLStorageModeShared) ? 2 : hv, &b->_b)) {
-        if (hv) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
+    if (nvmtl_vk_buffer_create(len, placement, &b->_b)) {
+        if (placement || integrated) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
         nvlog("newBufferWithLength:%lu private: VRAM refused - placing it in system memory", (unsigned long)len);
         if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
     }
     nvmtl_alloc_ok();
-    if (b->_storage == MTLStorageModeManaged && !b->_b.map && nvmtl_vk_buffer_create(len, 1, &b->_shadow)) {
+    if (managed && !integrated && !b->_b.map && nvmtl_vk_buffer_create(len, 1, &b->_shadow)) {
         nvlog("newBufferWithLength:%lu managed: shadow refused - placing it in system memory", (unsigned long)len);
         memset(&b->_shadow, 0, sizeof b->_shadow); nvmtl_vk_buffer_destroy(&b->_b);
         if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); return nil; }
@@ -1420,7 +1428,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         nvlog("newTextureWithDescriptor: 4:2:2 texture refused (needs a 2D one-level texture of even width, sampled only): %lux%lu type %lu usage 0x%lx",
               (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, (unsigned long)d.usage);
         return nil; }
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, 37u /* VK_FORMAT_R8G8B8A8_UNORM */, 4u, 0, 1, 0, 2u, 1u, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); return nil; }
+    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, 37u /* VK_FORMAT_R8G8B8A8_UNORM */, 4u, 0, 1, 0, 2u, 1u, nvmtl_cpu_storage(d.storageMode), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); return nil; }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue(); t->_usage = d.usage; t->_fmt = d.pixelFormat; t->_y422 = (uint32_t)d.pixelFormat;
     t->_y422Raw = [NSMutableData dataWithLength:nvmtl_y422_row_bytes((uint32_t)d.width) * (size_t)d.height];
@@ -1454,7 +1462,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         t->_q = nvmtl_device_queue();
         const uint32_t dtt = (uint32_t)d.textureType, dms = (d.textureType == MTLTextureType2DMultisample || dtt == 8) ? (uint32_t)d.sampleCount : 1u;
         if (nvmtl_vk_depth_create_full((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt,
-                                       nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u), (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
+                                       nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u), (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), nvmtl_cpu_storage(d.storageMode), &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
         t->_usage = d.usage;
         nvlog("newTextureWithDescriptor: %lux%lu DEPTH32F type %lu layers %u mips %u -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, t->_i.layers, t->_i.mips, (__bridge void *)t);
         return t;
@@ -1467,9 +1475,9 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
-        if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
+        if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, nvmtl_cpu_storage(d.storageMode), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
     } else
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), nvmtl_cpu_storage(d.storageMode), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage == 1;
@@ -1575,7 +1583,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
               (plane != 0 || pplanes > 1) ? "more than one plane" : ((size_t)w * (bpp ? bpp : 4) > prow || h > IOSurfaceGetHeight(surf)) ? "image larger than the surface"
               : (prow % (nvmtl_vk_vendor() == 0x8086 ? (bpp ? bpp : 4) : 32)) ? "the row is not a multiple of the pitch unit" : "the family VRAM could not be used", prow, pplanes);
     }
-    return nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
+    return nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, 0, &t->_i);
 }
 
 // A CAMetalLayer drawable with framebufferOnly=NO is, on real Metal, usable as a render target AND a compute/Core Image
@@ -2625,6 +2633,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     // 78cd991: every other resource falls back to system memory when VRAM refuses it; this one returned nil, and an app
     // that keeps the nil hands it back at build time while its instance descriptors still name the structure never built.
     if (nvmtl_vk_buffer_create((size < 256 ? 256 : size) + NVMTL_AS_HEADER, 0, &a->_b)) {
+        if (nvmtl_vk_is_integrated()) { nvmtl_alloc_failed("newAccelerationStructureWithSize"); return nil; }
         nvlog("newAccelerationStructureWithSize:%lu: VRAM refused - placing it in system memory", (unsigned long)size);
         if (nvmtl_vk_buffer_create((size < 256 ? 256 : size) + NVMTL_AS_HEADER, 1, &a->_b)) {
             nvmtl_alloc_failed("newAccelerationStructureWithSize");
@@ -2746,7 +2755,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     h->_hazard = hd.hazardTrackingMode;
     { const int sp = nvmtl_sparse_heap_init(h, hd); if (sp) return sp > 0 ? h : nil; }   // NVMTL_SPARSE_TEXTURES (NVMTLSparse.m)
     if (hd.type == MTLHeapTypePlacement) {
-        if (nvmtl_vk_heap_create(hd.size, hd.storageMode == MTLStorageModeShared, &h->_hm)) { nvlog("newHeapWithDescriptor: PLACEMENT %lu bytes FAILED", (unsigned long)hd.size); return nil; }
+        if (nvmtl_vk_heap_create(hd.size, hd.storageMode == MTLStorageModeShared || (nvmtl_vk_is_integrated() && hd.storageMode == MTLStorageModeManaged), &h->_hm)) { nvlog("newHeapWithDescriptor: PLACEMENT %lu bytes FAILED", (unsigned long)hd.size); return nil; }
         nvmtl_vk_heap_zero(&h->_hm, "placement");   // 5fcf1ad (nm271: placement heaps too - a fresh MTLHeap reads as zero either way)
         nvlog("newHeapWithDescriptor: PLACEMENT %lu bytes (%s) -> %p", (unsigned long)hd.size, hd.storageMode == MTLStorageModeShared ? "shared" : "private", (__bridge void *)h);
         return h;
@@ -2816,8 +2825,8 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     nvlog("recommendedMaxWorkingSetSize -> %llu MB", (unsigned long long)(ws >> 20));
     return ws;
 }
-- (BOOL)hasUnifiedMemory { return NO; }
-- (uint64_t)dedicatedMemorySize { return nvmtl_vk_vram_bytes(); }
+- (BOOL)hasUnifiedMemory { return nvmtl_vk_is_integrated() ? YES : NO; }
+- (uint64_t)dedicatedMemorySize { return nvmtl_vk_dedicated_bytes(); }
 
 // Metal's own answer when it has one (an "AAPL,slot-name" above the accelerator, or a GPU the kext calls removable);
 // otherwise the PCIe topology (nvmtl_pcie_place_of): a tunnelled GPU is external, one below a port with a slot is in a

@@ -368,3 +368,17 @@ static const uint8_t xp_xe2_xcs_offsets[] = {
 #undef POSTED
 #undef REG
 #undef REG16
+
+static inline const uint8_t *regOffsets(uint32_t gfx, uint8_t gucClass) {
+	// xe_lrc.c reg_offsets: MTL compute uses the non-copy XCS list. Keep Xe2 probe behaviour.
+	if (gucClass == 0 || (gucClass == 4 && (gfx < 1270 || gfx >= 2000))) {
+		if (gfx >= 2000) return xp_xe2_rcs_offsets;
+		if (gfx >= 1270) return xp_mtl_rcs_offsets;
+		if (gfx >= 1255) return xp_dg2_rcs_offsets;
+		if (gfx >= 1250) return xp_xehp_rcs_offsets;
+		return xp_gen12_rcs_offsets;
+	}
+	if (gucClass == 3) return gfx >= 2000 ? xp_xe2_bcs_offsets : xp_gen12_xcs_offsets;
+	if (gfx >= 2000) return xp_xe2_xcs_offsets;
+	return gfx >= 1255 ? xp_dg2_xcs_offsets : xp_gen12_xcs_offsets;
+}

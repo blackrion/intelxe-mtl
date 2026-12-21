@@ -2,6 +2,12 @@
 #pragma once
 #include "xe_memregion.h"
 
+// Report half of physical memory in whole MiB, bounded to 1.5–8 GiB.
+static inline uint64_t xeUmaBudgetBytes(uint64_t physicalBytes) {
+	const uint64_t mb = physicalBytes >> 21;
+	return (mb < 1536 ? 1536 : mb > 8192 ? 8192 : mb) << 20;
+}
+
 static inline bool xeFwMatches(const char *path, const char *name) {
 	if (!path || !name) return false;
 	const char *base = nullptr;

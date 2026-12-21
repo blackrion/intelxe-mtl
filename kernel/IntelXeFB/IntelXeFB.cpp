@@ -914,6 +914,8 @@ private:
 	// v10k diagnostics: the last cursor image written, as debug.intelxe.dispcheck (rb7d) prints it: word-wise FNV-1a over
 	// the 256 KB and its first 4 words, and how many images were rendered
 	uint32_t fCurFnv = 0, fCurW[4] = {}, fCurRenders = 0;
+	uint32_t fUmaPlaneDdb = 0;
+	bool latchUmaPlaneDdb();
 	bool cursorInit();
 	void cursorRender();
 	void cursorWriteLocked();
@@ -1395,7 +1397,8 @@ public:
 	bool fCrumbRead = false;
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
 		if (aperture != kIOFBSystemAperture) return nullptr;
-		if (fUma && fHomeBig && fUmaHome) {
+		if (fUma && fUmaHome && (fHomeBig ||
+		    (uint64_t)((fCurSpaceW * 4 + 63) & ~63u) * fCurSpaceH > (uint64_t)fRowBytes * fHeight)) {
 			// IOFramebuffer declares IODeviceMemory but uses the IOMemoryDescriptor interface.
 			fUmaHome->retain();
 			return reinterpret_cast<IODeviceMemory *>(fUmaHome);
@@ -1425,7 +1428,7 @@ public:
 		// an EDID size of another aspect (1280x1024 on 16:9) fills the panel: say so, as Apple's drivers do
 		if (mode >= 1 && mode <= fNumModes && fModes[mode - 1].stretched) info->flags |= kDisplayModeStretchedFlag;
 		if (const Prog *pm = progFind(mode))
-			if (!fUma && pm->t.horizontalScaled && pm->t.horizontalScaled != pm->t.horizontalActive) info->flags |= kDisplayModeAcceleratorBackedFlag;
+			if (pm->t.horizontalScaled && pm->t.horizontalScaled != pm->t.horizontalActive) info->flags |= kDisplayModeAcceleratorBackedFlag;
 		if (gpuScaledMode(mode)) info->flags |= kDisplayModeAcceleratorBackedFlag;   // issue #10: WindowServer scales it
 		return kIOReturnSuccess;
 	}
@@ -1490,11 +1493,14 @@ public:
 		// the cursor's coordinates come in the reported size (a HiDPI mode's scaled size); the plane runs the panel's
 		const uint32_t spaceW = w, spaceH = h;
 		{   // accelerator backed (a CoreDisplay HiDPI timing, or a GPU-scaled driver mode): WindowServer scales on the GPU
-			const intelxescale::PlaneSize ps = intelxescale::planeSize(!fUma && progFind(mode) != nullptr, gpuScaledMode(mode), w, h, fWidth, fHeight);
+			const intelxescale::PlaneSize ps = intelxescale::planeSize(progFind(mode) != nullptr, gpuScaledMode(mode), w, h, fWidth, fHeight);
 			w = ps.w; h = ps.h;
 		}
 		const uint64_t need = (uint64_t)((w * 4 + 63) & ~63u) * h;
-		if (need > (uint64_t)fRowBytes * fHeight && (need > kHomeMax || !homeBigAlloc())) {
+		// On UMA the reported aperture can exceed the native plane even with GPU scaling.
+		const uint64_t spaceNeed = (uint64_t)((spaceW * 4 + 63) & ~63u) * spaceH;
+		const uint64_t homeNeed = fUma && spaceNeed > need ? spaceNeed : need;
+		if (homeNeed > (uint64_t)fRowBytes * fHeight && (homeNeed > kHomeMax || !homeBigAlloc())) {
 			FBLOG("mode 0x%x: %ux%u needs the HiDPI home surface, which is not available", (unsigned)mode, w, h);
 			return kIOReturnNoMemory;
 		}
@@ -3365,6 +3371,23 @@ int IntelXeFramebuffer::vrrInfo(char *b, int n)
 // The image goes to a fixed 256x256 ARGB buffer (MCURSOR_MODE_256_ARGB_AX, the size Linux uses on skl+, stride 1 KB),
 // premultiplied as the cursor plane blends. The pipe scaler stretches plane 1 only; the cursor is at the panel's
 // resolution, so in a scaled mode the image is resampled by the same factor and positions are scaled.
+// Plane 1 must release the cursor blocks before CURBASE can arm them.
+bool IntelXeFramebuffer::latchUmaPlaneDdb()
+{
+	const int p = fPipe;
+	wr(PLANE_BUF_CFG1(p), fUmaPlaneDdb);
+	wr(PLANE_SURF(p), rd(PLANE_SURF(p)));
+	const uint32_t frame = rd(FRMCOUNT(p));
+	const uint64_t deadline = absIn(60000);
+	while (mach_absolute_time() < deadline) {
+		const uint32_t next = rd(FRMCOUNT(p));
+		if (next != ~0u && next != frame) return true;
+		IOSleep(1);
+	}
+	FBLOG("cursor: timed out waiting for plane 1 DDB to latch");
+	return false;
+}
+
 bool IntelXeFramebuffer::cursorInit()
 {
 	if (!fCurAllowed || fPipe < 0 || !fRegs || !fBarLen) return false;
@@ -3379,8 +3402,15 @@ bool IntelXeFramebuffer::cursorInit()
 	// DDB: right after plane 1's blocks (the GOP's allocation), inside the first DBUF slice (1024 blocks on BMG)
 	const uint32_t buf = rd(PLANE_BUF_CFG1(p)), end = (buf >> 16) & 0xFFF;
 	const uint32_t cur = rd(CUR_BUF_CFG(p));
-	if (cur || end + 1 + kCurDdbBlocks > 1024) { FBLOG("cursor: no DDB room (plane 1 0x%08x, cursor 0x%08x)", buf, cur); return false; }
-	fCurDdb = end + 1;
+	if (fUma) {
+		if (!intelxeuma::cursorDdbSplit(buf, cur, kCurDdbBlocks, fUmaPlaneDdb, fCurDdb)) {
+			FBLOG("cursor: no DDB room (plane 1 0x%08x, cursor 0x%08x)", buf, cur);
+			return false;
+		}
+	} else {
+		if (cur || end + 1 + kCurDdbBlocks > 1024) { FBLOG("cursor: no DDB room (plane 1 0x%08x, cursor 0x%08x)", buf, cur); return false; }
+		fCurDdb = end + 1;
+	}
 	fCurLock = IOSimpleLockAlloc();
 	fCurImgLock = IOLockAlloc();
 	fCurSrc = (uint32_t *)IOMalloc(kCurBytes);
@@ -3390,7 +3420,10 @@ bool IntelXeFramebuffer::cursorInit()
 		if (IODeviceMemory *m = IODeviceMemory::withRange(fBarBase + kCurDpa, kCurBytes)) { fCurMap = m->map(kIOMapWriteCombineCache); m->release(); }
 	}
 	if (!fCurLock || !fCurImgLock || !fCurSrc || !fCurMap) { FBLOG("cursor: no memory"); return false; }   // stop() frees what exists
-	if (fUma) { fCurDpa = 0; fCurReady = true; return true; }
+	if (fUma) {
+		if (fUmaPlaneDdb != buf && !latchUmaPlaneDdb()) return false;
+		fCurDpa = 0; fCurReady = true; return true;
+	}
 	bzero((void *)fCurMap->getVirtualAddress(), kCurBytes);
 	__asm__ __volatile__("sfence" ::: "memory");
 	l2Flush();
@@ -3598,10 +3631,7 @@ IOReturn IntelXeFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
 // (validateDetailedTiming) and enables VRR when such a timing is set (hwSetMode -> hwEnableVRR); this does the same.
 const char *IntelXeFramebuffer::progCheck(const IODetailedTimingInformationV2 &t) const
 {
-	if (fUma && (t.verticalActive + t.verticalBlanking != fVT || t.pixelClock != fPclk ||
-	             ((t.horizontalScaled || t.verticalScaled) &&
-	              (!fScaling || fHomeOwned != 1 || fWidth != 2880 || fHeight != 1920 ||
-	               t.horizontalScaled != 3072 || t.verticalScaled != 2048)))) return "fixed eDP timing";
+	if (fUma && (t.verticalActive + t.verticalBlanking != fVT || t.pixelClock != fPclk)) return "fixed eDP timing";
 	if (t.horizontalActive != fWidth || t.verticalActive != fHeight) return "active size";
 	if (t.horizontalActive + t.horizontalBlanking != fHT) return "horizontal total";
 	// syncs: the firmware's stay on the pipe (nothing reprograms them); a timing that names others (DisplayID's
@@ -3621,7 +3651,7 @@ const char *IntelXeFramebuffer::progCheck(const IODetailedTimingInformationV2 &t
 			if (!fScalerPublished || fHomeOwned < 0) return "no HiDPI home surface";
 			if (!sw || !sh || sw < t.horizontalActive || sh < t.verticalActive) return "upscaled timing";
 			if (t.horizontalScaledInset || t.verticalScaledInset || t.scalerFlags) return "scaler inset or flags";
-			if (sw > kScalerMaxW || (uint64_t)((sw * 4 + 63) & ~63u) * sh > kHomeMax) return "scaled size above the scaler's";
+			if (sw > kScalerMaxW || (fUma && sh > kScalerMaxH) || (uint64_t)((sw * 4 + 63) & ~63u) * sh > kHomeMax) return "scaled size above the scaler's";
 			const uint32_t hs = (uint32_t)(((uint64_t)sw << 16) / t.horizontalActive), vs = (uint32_t)(((uint64_t)sh << 16) / t.verticalActive);
 			if (hs >= 0x30000 || vs >= 0x30000) return "downscale of 3 or more";
 			const uint64_t hsc = (hs & ~0xFFFFu) + 2ull * (hs & 0xFFFFu);
@@ -3726,7 +3756,7 @@ IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCou
 		info.nominalWidth = scaled ? t->horizontalScaled : t->horizontalActive;
 		info.nominalHeight = scaled ? t->verticalScaled : t->verticalActive;
 		info.maxDepthIndex = 0;   // one depth: 32-bit direct (getPixelInformation)
-		if (!fUma && scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive))
+		if (scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive))
 			info.flags |= kDisplayModeAcceleratorBackedFlag;
 		info.refreshRate = (uint32_t)((t->pixelClock << 16) / ((uint64_t)(t->horizontalActive + t->horizontalBlanking) * vt));
 	}
@@ -4177,6 +4207,11 @@ void IntelXeFramebuffer::resumeDisplay()
 	if (r) fResumeFails++;
 	else fDpmsDown = false;                          // the restore modeset also brought a DPMS-off output back
 	dispLock();
+	if (fUma && fUmaPlaneDdb && fCurReady && !latchUmaPlaneDdb()) {
+		fCurReady = false;
+		wr(CUR_WM(fPipe, 0), 0);
+		wr(CUR_BUF_CFG(fPipe), 0);
+	}
 	// plane registers, scaler, surface home; the plane's enable stays as display sleep left it (blank(false) on the
 	// display's own wake turns it on)
 	programMode(fModeW, fModeH);   // writes the plane's colour registers again (planeNoarm)

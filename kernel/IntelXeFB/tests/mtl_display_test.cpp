@@ -104,4 +104,20 @@ static void panel() {
 		}
 	}
 }
-int main() { gop(); panel(); puts("MTL display checks passed"); }
+static void cursorDdb() {
+	using intelxeuma::cursorDdbSplit;
+	uint32_t plane, cursor;
+	assert(cursorDdbSplit(0x07ff0000, 0, 32, plane, cursor));
+	assert(plane == 0x07df0000 && cursor == 2016 && cursor + 31 == 2047);
+	assert(cursorDdbSplit(0x03df0008, 0, 32, plane, cursor));
+	assert(plane == 0x03df0008 && cursor == 992);
+	assert(cursorDdbSplit(0x03ff0000, 0, 512, plane, cursor));
+	assert(plane == 0x01ff0000 && cursor == 512);
+	assert(!cursorDdbSplit(0x03ff0000, 0, 513, plane, cursor));
+	assert(!cursorDdbSplit(0x07ff0000, 1, 32, plane, cursor));
+	assert(!cursorDdbSplit(0x07ff0001, 0, 32, plane, cursor));
+	assert(!cursorDdbSplit(0x08000000, 0, 32, plane, cursor));
+	assert(!cursorDdbSplit(0x07ff0000, 0, ~0u, plane, cursor));
+}
+
+int main() { cursorDdb(); gop(); panel(); puts("MTL display checks passed"); }

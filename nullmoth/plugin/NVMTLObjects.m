@@ -1890,7 +1890,6 @@ static void nvmtl_scanout_put(nvmtl_scanout *e) { if (e) pthread_mutex_unlock(&g
 // disarmed phase 4 everywhere and left CPU readers with stale pages.
 #include "nvmtl_scanout_p4.h"
 static nvmtl_sorb_mode nvmtl_scanout_rb_mode(void) {
-    if (nvmtl_vk_is_integrated()) return NVMTL_SORB_FULL; // VRAM page-off is unavailable on UMA
     static int env = -1, was = -1;
     if (env < 0) { const char *e = getenv("NVMTL_SCANOUT_READBACK"); env = (int)nvmtl_sorb_parse(e);
         if (nvmtl_scanout_on()) nvlog("scan-out: bound composites: %s (NVMTL_SCANOUT_READBACK=%s)", nvmtl_sorb_name((nvmtl_sorb_mode)env), e ? e : "unset"); }

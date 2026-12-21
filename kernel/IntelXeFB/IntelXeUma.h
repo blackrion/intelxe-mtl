@@ -4,6 +4,23 @@
 
 namespace intelxeuma {
 inline bool display14(uint32_t gmd) { return (gmd >> 14) == (14u << 8); }
+// DDB register ends are inclusive. Prefer unused space in slice 0, otherwise
+// reserve the top of a zero-based GOP allocation and leave at least 512 blocks.
+inline bool cursorDdbSplit(uint32_t planeBuf, uint32_t curBuf, uint32_t curBlocks,
+                           uint32_t &newPlaneBuf, uint32_t &curDdbStart) {
+	if (curBuf || !curBlocks) return false;
+	const uint32_t start = planeBuf & 0xfff, end = (planeBuf >> 16) & 0xfff;
+	if (end + 1ull + curBlocks <= 1024) {
+		newPlaneBuf = planeBuf;
+		curDdbStart = end + 1;
+		return true;
+	}
+	if (start || end < 512 || end >= 2048 || end + 1 < curBlocks + 512ull) return false;
+	newPlaneBuf = (end - curBlocks) << 16;
+	curDdbStart = end + 1 - curBlocks;
+	return true;
+}
+
 inline bool dmaRange(uint64_t pa, uint64_t len) {
 	return len && !((pa | len) & 4095) && pa < (1ull << 46) && len <= (1ull << 46) - pa;
 }

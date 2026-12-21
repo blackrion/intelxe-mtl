@@ -4009,7 +4009,11 @@ static int nmxScanPageoff(unsigned sid, IOMemoryDescriptor *md, bool tryLock)
     if (pin) nmxIntelXeCall("intelxePinGet", pin);
     IOLockUnlock(l);
     if (!pin) return 0;
-    nvSurfWaitReady(sid);
+    if (!nvSurfWaitReady(sid) && gNmxUMA) {
+        nmxIntelXeCall("intelxePinPut", pin);
+        OSAddAtomic64(1, &gCntNmxP4Fail);
+        return -1;
+    }
     len = (len + 0xfff) & ~0xfffull;
     if (len > md->getLength()) len = md->getLength() & ~0xfffull;
     IntelXePinCopy q; bzero(&q, sizeof q);
@@ -4294,7 +4298,6 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
     // kNmxScNotFound (not bound by this client) / kNmxScBad (no family resource: a CPU lock would not page it off) - the
     // plugin then reads back after all. newer 0: page it off now if it is marked (before an unbind).
     if (selector == 2) {
-        if (gNmxUMA) return kIOReturnUnsupported;
         if (args->scalarInputCount < 2 || args->scalarOutputCount < 1) return kIOReturnBadArgument;
         const unsigned sid = (unsigned)args->scalarInput[0];
         const bool newer = args->scalarInput[1] != 0;

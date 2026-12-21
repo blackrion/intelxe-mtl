@@ -9357,7 +9357,7 @@ int xeScanoutPin(void *task, uint64_t va, uint64_t size, uint64_t *dpa, void **p
 				const uint64_t off = b.off + (va - b.addr);
 				const bool system = !gXePlat->isDgfx;
 				if (!bo || bo->user || (system ? (!runs || !bo->sys || bo->vram) : (!bo->vram || (!runs && !bo->contig)))) err = ENOTSUP;
-				else if (off + size > bo->size || (((system ? 0 : bo->dpa) + off) & 0xfff) || (size & 0xfff)) err = EINVAL;
+				else if ((system && off != 0) || off + size > bo->size || (((system ? 0 : bo->dpa) + off) & 0xfff) || (size & 0xfff)) err = EINVAL;
 				else if (bo->migrating) err = EBUSY;
 				else if (runs) {   // walk the blocks over [off, off + size)
 					uint32_t n = 0;
@@ -10669,14 +10669,31 @@ int xeSurfCopy(IntelXeSurfCopy *q) {
 	}
 	return err;
 }
-// gpuperf phase 4 ("intelxeCopyPinToPages"): a scan-out pin's VRAM (the BO xeScanoutPin pinned; the caller holds the pin, or
+// gpuperf phase 4 ("intelxeCopyPinToPages"): a scan-out pin's backing storage (the BO xeScanoutPin pinned; the caller holds the pin, or
 // a reference from "intelxePinGet") into an IOSurface's pages, for WindowServer composites whose system-memory readback
 // was dropped: NMXAccel pages them off when the CPU locks them or a frame is copied instead of flipped. The caller has
 // waited for the composite's GPU work (its mark).
 int xeCopyPinToPages(IntelXePinCopy *q) {
-	if (!q || q->version != INTELXE_SV_KABI_VERSION || !q->pin || !q->md || !svInit()) return EINVAL;
+	if (!q || q->version != INTELXE_SV_KABI_VERSION) return EINVAL;
+	auto *bo = static_cast<XeBo *>(q->pin);
+	auto *md = static_cast<IOMemoryDescriptor *>(q->md);
 	uint64_t us = 0;
-	const int err = svCopyBo(static_cast<XeBo *>(q->pin), 0, static_cast<IOMemoryDescriptor *>(q->md), q->len, true, q->timeoutMs, &us);
+	int err = EINVAL;
+	if (!gXePlat->isDgfx) {
+		// UMA pins always start at BO offset zero. No VRAM staging or copy engine needed.
+		if (bo && md && bo->sys && q->len && q->len <= bo->size && q->len <= md->getLength()) {
+			const uint64_t start = nowNs();
+			void *src = bo->sys->getBytesNoCopy();
+			// After the GPU wait, invalidate the kernel WB alias for noncoherent WC BOs.
+			if (src && xeSystemBoWC(gXePlat, bo->caching == DRM_XE_GEM_CPU_CACHING_WC))
+				flushRange(src, q->len);
+			err = src && md->writeBytes(0, src, q->len) == q->len ? 0 : EIO;
+			us = (nowNs() - start) / 1000;
+		}
+	} else {
+		if (!bo || !md || !svInit()) return EINVAL;
+		err = svCopyBo(bo, 0, md, q->len, true, q->timeoutMs, &us);
+	}
 	q->usec = us; q->err = err;
 	if (err) gSVSt.copyFail++; else { gSVSt.pinPageoffs++; gSVSt.copyUs += us; }
 	return err;

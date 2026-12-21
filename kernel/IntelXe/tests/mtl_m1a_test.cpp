@@ -53,6 +53,11 @@ static void stolen() {
 }
 
 int main() {
+	constexpr uint64_t mib = 1ull << 20;
+	assert(xeUmaBudgetBytes(2048 * mib) == 1536 * mib);
+	assert(xeUmaBudgetBytes(8193 * mib) == 4096 * mib);
+	assert(xeUmaBudgetBytes(16384 * mib) == 8192 * mib);
+	assert(xeUmaBudgetBytes(32768 * mib) == 8192 * mib);
 	stolen();
 	constexpr unsigned gfx = 12u << 22 | 70u << 14, media = 13u << 22, display = 14u << 22;
 	assert(xeMtlIdentity(gfx | 3, media, display));

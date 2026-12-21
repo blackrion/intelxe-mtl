@@ -63,6 +63,7 @@
 #include "guc_abi.h"
 #include "lrc.h"
 #include "xe_memregion.h"
+#include <mach/vm_param.h>
 #include "xe_m1a.h"
 #include "xe_probe_css.h"
 #include "xe_probe_checks.h"
@@ -1649,7 +1650,13 @@ int IntelXe::pcodeInitStatusLocked() {
 // aperture. SG_TILE_ADDR_RANGE0 bits 17:8 hold the tile's local memory in GB (xe_vram.c). rb7u: a card that does not
 // answer yet reads 0xffffffff (1023 GB in About This Mac on macOS 26): nothing is published from such a read.
 void IntelXe::publishVram() {
-	if (!xePlatformHasVram(gXePlat) || !mapBar0()) return;
+	if (!xePlatformHasVram(gXePlat)) {
+		uint64_t bytes = xeUmaBudgetBytes(max_mem);
+		pci->setProperty("VRAM,totalsize", &bytes, sizeof(bytes));
+		pci->setProperty("VRAM,totalMB", bytes >> 20, 32);
+		return;
+	}
+	if (!mapBar0()) return;
 	const uint32_t r = rd(SG_TILE_ADDR_RANGE0);
 	const uint64_t gb = (r >> 8) & 0x3ff;
 	if (r == 0xffffffffu || !gb || gb > 64) return;

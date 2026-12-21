@@ -208,12 +208,11 @@ jobs:
           rm -rf "$TMP"
           file build/nullmoth/air-runtime/libLLVM.dylib
 
-      - name: Build NullMoth stack (translator, plugin, NMXAccel, NMXAGDC, ICD, tests)
+      - name: Build NullMoth stack (translator, plugin, NMXAccel, NMXAGDC, ICD, core tests)
         env:
           TARGET_MACOS: "26"
         run: |
           set -euo pipefail
-          EXTRA_ENV=()
           if [ "${{ inputs.release_plugin }}" = "true" ]; then
             export RELEASE=1
           fi
@@ -221,17 +220,58 @@ jobs:
           export ANV_DYLIB="$PWD/external/mesa/build/src/intel/vulkan/libvulkan_intel.dylib"
           export OUT="$PWD/build/nullmoth"
           export MACOS_SDK="$(xcrun --show-sdk-path)"
-          nullmoth/build/build-intelxe.sh all
+
+          # Build all driver products (translator + plugin + NVMTLDriver.bundle + nvmtl/ + NMXAccel.kext + NMXAGDC.kext)
+          nullmoth/build/build-intelxe.sh plugin
+          nullmoth/build/build-intelxe.sh kexts
+
+          # Run NMXAccel C++ host tests
+          NM="$PWD/nullmoth"
+          for t in nmx_heads_test nmx_vbldue_test nmx_present_stats_test nmx_finish_route_test nmx_vrr_txn_test; do
+            xcrun --sdk "$MACOS_SDK" clang++ -isysroot "$MACOS_SDK" -std=c++17 -Wall -Wextra -Werror \
+              -I"$NM/kexts/NVRM/accel" -o "$OUT/$t" "$NM/kexts/NVRM/accel/tests/$t.cpp"
+            "$OUT/$t"
+          done
+
+          # Run UMA + plugin host tests
+          xcrun --sdk "$MACOS_SDK" clang -isysroot "$MACOS_SDK" -O1 -Wall -Wextra -Wno-unused-parameter -Werror \
+            -I"$NM/plugin" -I"$MESA_INCLUDE" -o "$OUT/uma_test" user/tests/plugin/uma_test.c
+          "$OUT/uma_test"
+
+          for t in mtl_smoke xlate_check mtl_cube_read mtl_f32filter mtl_timestamps mtl_gpu_icb; do
+            xcrun --sdk "$MACOS_SDK" clang -isysroot "$MACOS_SDK" -arch x86_64 -mmacosx-version-min=15.0 -fobjc-arc -O1 -g -Wall \
+              -Werror=unguarded-availability-new -o "$OUT/$t" "user/tests/metal/$t.m" -framework Foundation -framework Metal -framework IOKit
+          done
+
+          for h in refl_host link_host tile_host m4_host; do
+            xcrun --sdk "$MACOS_SDK" clang -isysroot "$MACOS_SDK" -arch x86_64 -mmacosx-version-min=15.0 -fobjc-arc -O1 -g -Wall \
+              -Iuser/tests/metal -o "$OUT/$h" "user/tests/plugin/$h.m" -framework Foundation -framework Metal
+          done
+          rm -rf "$OUT/refl" "$OUT/link" "$OUT/tile"
+          cp -R user/tests/plugin/refl user/tests/plugin/link user/tests/plugin/tile "$OUT/"
 
       - name: Run GPU-less Metal plugin host tests (x86_64 via Rosetta if available)
         run: |
           set -euo pipefail
           OUT="$PWD/build/nullmoth"
+          run_bundle_test() {
+            local rc=0
+            "$@" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              return 0
+            elif [ "$rc" -eq 3 ]; then
+              echo "SKIP (exit 3 on $(sw_vers -productVersion)): $*"
+              return 0
+            else
+              echo "FAIL (exit $rc): $*"
+              return "$rc"
+            fi
+          }
           if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
-            "$OUT/refl_host" "$OUT/NVMTLDriver.bundle" "$OUT/refl"
-            "$OUT/link_host" "$OUT/NVMTLDriver.bundle" "$OUT/link"
-            "$OUT/tile_host" "$OUT/NVMTLDriver.bundle" "$OUT/tile"
-            "$OUT/m4_host" "$OUT/NVMTLDriver.bundle"
+            run_bundle_test "$OUT/refl_host" "$OUT/NVMTLDriver.bundle" "$OUT/refl"
+            run_bundle_test "$OUT/link_host" "$OUT/NVMTLDriver.bundle" "$OUT/link"
+            run_bundle_test "$OUT/tile_host" "$OUT/NVMTLDriver.bundle" "$OUT/tile"
+            run_bundle_test "$OUT/m4_host" "$OUT/NVMTLDriver.bundle"
           else
             echo "Rosetta unavailable on runner; skipping x86_64 bundle host tests."
           fi

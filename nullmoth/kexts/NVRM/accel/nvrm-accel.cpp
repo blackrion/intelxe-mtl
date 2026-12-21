@@ -56,6 +56,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #include "nvaccel_stubs.h"
 #ifdef NMX_ACCEL
 #include "intelxe_surfvram_kabi.h"
+#include "nmx_telemetry.h"
 #include "intelxe_bootargs.h"   // -intelxe_noaccel and its name before the rename, for one release
 #endif
 #ifdef NMX_ACCEL
@@ -385,6 +386,173 @@ public:
     bool                fTempLogged = false;
     IONotifier *fFBNote = nullptr;
 #ifdef NMX_ACCEL
+    IOTimerEventSource *fTelemetryTimer = nullptr;
+    thread_call_t fTelemetryCall = nullptr;
+    IOLock *fTelemetryLock = nullptr;
+    bool fTelemetryStopping = false, fTelemetryInFlight = false;
+    IOService *fIntelXe = nullptr;
+    const OSSymbol *fSymTelemetry = nullptr;
+    NmxTelemetryState fTelemetryState {};
+    NmxTelemetryOut fTelemetry {};
+    bool fSampleNext = true;
+
+    void startNmxTelemetry() {
+        IOWorkLoop *wl = getWorkLoop();
+        if (!wl || fTelemetryTimer) return;
+        fSymTelemetry = OSSymbol::withCString("intelxeGpuTelemetry");
+        fTelemetryLock = IOLockAlloc();
+        fTelemetryCall = thread_call_allocate(&NVAccel::telemetrySampleFire, this);
+        if (!fSymTelemetry || !fTelemetryLock || !fTelemetryCall) {
+            stopNmxTelemetry();
+            return;
+        }
+        fTelemetryTimer = IOTimerEventSource::timerEventSource(this, &NVAccel::telemetryFired);
+        if (!fTelemetryTimer || wl->addEventSource(fTelemetryTimer) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(fTelemetryTimer);
+            stopNmxTelemetry();
+            return;
+        }
+        fTelemetryTimer->setTimeoutMS(5000);
+    }
+
+    void stopNmxTelemetry() {
+        if (fTelemetryLock) {
+            IOLockLock(fTelemetryLock);
+            fTelemetryStopping = true;
+            IOLockUnlock(fTelemetryLock);
+        }
+        if (fTelemetryTimer) {
+            fTelemetryTimer->disable();
+            fTelemetryTimer->cancelTimeout();
+            if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fTelemetryTimer);
+            OSSafeReleaseNULL(fTelemetryTimer);
+        }
+        if (fTelemetryCall) {
+            const bool cancelled = thread_call_cancel(fTelemetryCall);
+            if (fTelemetryLock) { // Startup can fail before the timer is armed.
+                IOLockLock(fTelemetryLock);
+                if (cancelled) {
+                    fTelemetryInFlight = false;
+                } else {
+                    while (fTelemetryInFlight)
+                        IOLockSleep(fTelemetryLock, &fTelemetryInFlight, THREAD_UNINT);
+                }
+                IOLockUnlock(fTelemetryLock);
+            }
+            // XNU may still be returning from the callback after the wakeup.
+            unsigned retries = 0;
+            while (!thread_call_free(fTelemetryCall)) {
+                if (++retries > 1000) {
+                    ALOG("telemetry thread call still busy after 1000 retries");
+                    break;
+                }
+                IOSleep(1);
+            }
+            fTelemetryCall = nullptr;
+        }
+        OSSafeReleaseNULL(fIntelXe);
+        OSSafeReleaseNULL(fSymTelemetry);
+        if (fTelemetryLock) IOLockFree(fTelemetryLock);
+        fTelemetryLock = nullptr;
+    }
+
+    static void telemetrySampleFire(thread_call_param_t p0, thread_call_param_t) {
+        auto *me = static_cast<NVAccel *>(p0);
+        me->sampleNmxTelemetry();
+        IOLockLock(me->fTelemetryLock);
+        me->fTelemetryInFlight = false;
+        IOLockWakeup(me->fTelemetryLock, &me->fTelemetryInFlight, false);
+        IOLockUnlock(me->fTelemetryLock);
+    }
+
+    void sampleNmxTelemetry() {
+        if (fIntelXe && fIntelXe->isInactive()) {
+            OSSafeReleaseNULL(fIntelXe);
+            fTelemetryState = {};
+            IOLockLock(fTelemetryLock);
+            fTelemetry = {};
+            fTelemetry.has_busy = true;
+            IOLockUnlock(fTelemetryLock);
+            return;
+        }
+        if (!fIntelXe) {
+            // Only the IntelXe sibling on this accelerator's PCI function.
+            OSIterator *it = fPCI->getChildIterator(gIOServicePlane);
+            if (!it) return;
+            while (OSObject *obj = it->getNextObject()) {
+                IOService *svc = OSDynamicCast(IOService, obj);
+                if (!svc || !svc->metaCast("IntelXe") || svc->isInactive()) continue;
+                svc->retain();
+                fIntelXe = svc;
+                break;
+            }
+            it->release();
+            if (!fIntelXe) return;
+        }
+        IntelXeGpuTelemetry cur {};
+        cur.version = INTELXE_TELEMETRY_KABI_VERSION;
+        IOReturn ret = fIntelXe->callPlatformFunction(fSymTelemetry, false, &cur, nullptr, nullptr, nullptr);
+        if (ret != kIOReturnSuccess) return; // Busy: keep both the output and the baseline.
+        if (cur.core_count && !getProperty("gpu-core-count"))
+            setProperty("gpu-core-count", (unsigned long long)cur.core_count, 32);
+        NmxTelemetryOut next {};
+        nmxTelemetryUpdate(fTelemetryState, cur, next);
+        IOLockLock(fTelemetryLock);
+        fTelemetry = next;
+        IOLockUnlock(fTelemetryLock);
+    }
+
+    void publishNmxTelemetry(const NmxTelemetryOut &snap) {
+        if (!snap.has_busy) return;
+        struct Stat { const char *key; bool valid; uint32_t value; };
+        const Stat stats[] = {
+            {"Device Utilization %", true, snap.busy_pct},
+            {"GPU Activity(%)", true, snap.busy_pct},
+            {"Core Clock(MHz)", snap.has_clock, snap.act_mhz},
+            {"Temperature(C)", snap.has_temp, (uint32_t)snap.pkg_temp_c}
+        };
+        // The family periodically replaces the dictionary. Compare against the
+        // live values so an unchanged sample can restore missing keys.
+        OSObject *snapshot = copyProperty("PerformanceStatistics");
+        OSDictionary *cur = OSDynamicCast(OSDictionary, snapshot);
+        OSDictionary *next = nullptr;
+        for (const auto &stat : stats) {
+            OSObject *old = cur ? cur->getObject(stat.key) : nullptr;
+            OSNumber *num = OSDynamicCast(OSNumber, old);
+            if (stat.valid ? (num && num->numberOfBits() == 32 && num->unsigned32BitValue() == stat.value) : !old)
+                continue;
+            if (!next) next = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(4);
+            if (!next) break;
+            if (stat.valid) {
+                OSNumber *value = OSNumber::withNumber((unsigned long long)stat.value, 32);
+                if (value) { next->setObject(stat.key, value); value->release(); }
+            } else {
+                next->removeObject(stat.key);
+            }
+        }
+        if (next) { setProperty("PerformanceStatistics", next); next->release(); }
+        if (snapshot) snapshot->release();
+    }
+
+    static void telemetryFired(OSObject *owner, IOTimerEventSource *sender) {
+        auto *me = static_cast<NVAccel *>(owner);
+        if (me->isInactive()) return;
+        IOLockLock(me->fTelemetryLock);
+        if (me->fTelemetryStopping) {
+            IOLockUnlock(me->fTelemetryLock);
+            return;
+        }
+        const NmxTelemetryOut snap = me->fTelemetry;
+        if (me->fSampleNext && !me->fTelemetryInFlight) {
+            me->fTelemetryInFlight = true;
+            thread_call_enter(me->fTelemetryCall);
+        }
+        me->fSampleNext = !me->fSampleNext;
+        IOLockUnlock(me->fTelemetryLock);
+        me->publishNmxTelemetry(snap);
+        sender->setTimeoutMS(250);
+    }
+
     volatile SInt32 fRegistered = 0;
     thread_call_t fAutoCall = nullptr, fRegDeadline = nullptr;
     void registerOnce(const char *why) {
@@ -505,30 +673,31 @@ public:
         bool forceLib = PE_parse_boot_argn("nmxplugin", arg, sizeof arg) && !strncmp(arg, "lib", 3);
         bool sys = false;
         int lerr = -1;
-        if (!forceLib) {
+        vfs_context_t ctx = vfs_context_create(nullptr);
+        if (ctx && !forceLib) {
             vnode_t fp = NULLVP;
-            if (!vnode_lookup("/Library/GPUBundles/NVMTLDriver.use-library", 0, &fp, vfs_context_current())) {
+            if (!vnode_lookup("/Library/GPUBundles/NVMTLDriver.use-library", 0, &fp, ctx)) {
                 vnode_put(fp);
                 forceLib = true;
             }
         }
-        if (!forceLib) {
+        if (ctx && !forceLib) {
             vnode_t vp = NULLVP;
-            lerr = vnode_lookup("/System/Library/Extensions/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver", 0, &vp,
-                                vfs_context_current());
+            lerr = vnode_lookup("/System/Library/Extensions/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver", 0, &vp, ctx);
             if (!lerr) {
                 sys = true;
                 vnode_put(vp);
             }
         }
         bool libRenamed = false;
-        if (!sys) {
+        if (ctx && !sys) {
             vnode_t lp = NULLVP;
-            if (!vnode_lookup("/Library/GPUBundles/NVMTLDriverLib.bundle", 0, &lp, vfs_context_current())) {
+            if (!vnode_lookup("/Library/GPUBundles/NVMTLDriverLib.bundle", 0, &lp, ctx)) {
                 vnode_put(lp);
                 libRenamed = true;
             }
         }
+        if (ctx) vfs_context_rele(ctx);
         const char *name = sys ? "NVMTLDriver" : libRenamed ? "../../../Library/GPUBundles/NVMTLDriverLib"
                                                             : "../../../Library/GPUBundles/NVMTLDriver";
 #ifdef NMX_NOMETAL_FALLBACK
@@ -1219,8 +1388,16 @@ public:
             // and on the B580 for every surface, not only those with a VRAM copy (NVResource::pageoff): the plugin
             // then folds WindowServer's surface-out into the writing job and drops its commit-time capture wait
             setProperty("NMXSurfaceWaitAll", 1ULL, 32);
-            if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider))
-                if (pci->configRead16(0x00) == 0x8086) setProperty(kNmxIntelXeClientKey, (unsigned long long)kNmxIntelXeType, 32);
+            fPCI = OSDynamicCast(IOPCIDevice, provider);
+            if (fPCI && fPCI->configRead16(0x00) == 0x8086) {
+                setProperty(kNmxIntelXeClientKey, (unsigned long long)kNmxIntelXeType, 32);
+                if (OSObject *obj = fPCI->copyProperty("gpu-core-count")) {
+                    OSNumber *cores = OSDynamicCast(OSNumber, obj);
+                    if (cores && cores->unsigned32BitValue()) setProperty("gpu-core-count", cores);
+                    obj->release();
+                }
+                startNmxTelemetry();
+            }
             selectMetalPlugin("start");   // before registerService: the first Metal client already sees the choice
 #endif
 #ifdef NMX_ACCEL
@@ -1286,8 +1463,8 @@ public:
               ALOG("user-client carriers: %u of %u ready (each holds ~1019 clients before "
                    "IOService::attach starts sleeping)", n, (unsigned)NV_CARRIERS); }
             enableFromHook("start");
-            fPCI = OSDynamicCast(IOPCIDevice, provider);
 #ifndef NMX_ACCEL   // NVIDIA TSENS register (BAR0 + 0x20460): another vendor's BAR0 holds something else there
+            fPCI = OSDynamicCast(IOPCIDevice, provider);
             startTemperature();
 #endif
             ALOG("display machine framebuffer count after the family sweep = %u", fDM ? fDM->getFramebufferCount() : 0xFFFFFFFFu);
@@ -1412,6 +1589,7 @@ public:
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
         ALOG("stop");
 #ifdef NMX_ACCEL
+        stopNmxTelemetry();
         // shutdown breadcrumb for the kernel agent (read with `nvram nmxaccel-shutdown`; nothing clears it but the next stop)
         if (IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane)) {
             if (OSString *v = OSString::withCString("1 NMXAccel stop")) { o->setProperty("nmxaccel-shutdown", v); v->release(); }
@@ -4946,7 +5124,7 @@ static int nmxHeadsText(char *b, int cap)
 }
 static int nmxaccel_heads_sysctl SYSCTL_HANDLER_ARGS
 {
-    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
     const int cap = 6144;
     char *b = (char *)IOMalloc(cap);
     if (!b) return ENOMEM;

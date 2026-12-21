@@ -157,6 +157,22 @@ int main() {
 	CHECK(!strcmp(t, "act 2100 MHz, req 2400 MHz, RP0 2850 MHz, RPn 400 MHz, package 47 C, VRAM 52 C\n"),
 		"the range is not in the text: %s", t);
 
+	XeSensorsSample mtl;
+	xeSensorsBegin(mtl, INTELXE_SENSORS_OK, 123);
+	xeSensorsSetRegs(mtl, b580.wp1, b580.req, b580.cap, b580.pkg, b580.vram, false);
+	CHECK(mtl.s.valid == INTELXE_SENSORS_FREQ && !mtl.s.pkg_temp_c && !mtl.s.vram_temp_c, "MTL frequency only");
+	const char expected[] = "act 2100 MHz, req 2400 MHz, RP0 2850 MHz, RPn 400 MHz, package n/a, VRAM n/a\n";
+	for (size_t len = 0; len <= strlen(expected) + 2; ++len) {
+		char ref[sizeof t];
+		memset(ref, 0x5a, sizeof ref);
+		memset(t, 0x5a, sizeof t);
+		int full = snprintf(ref, len, "%s", expected);
+		CHECK(xeSensorsText(t, len, mtl) == full && !memcmp(ref, t, sizeof t), "MTL len %zu", len);
+	}
+	mtl = {};
+	xeSensorsSetRegs(mtl, 0xffffffffu, 0, 0xffffffffu, 0, 0, false);
+	CHECK(mtl.s.state == INTELXE_SENSORS_NO_ANSWER && !mtl.s.valid, "MTL absent");
+
 	Legacy gone = b580;
 	gone.wp1 = gone.cap = 0xffffffffu;
 	x = sampleOf(gone);

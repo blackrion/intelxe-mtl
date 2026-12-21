@@ -458,18 +458,56 @@ void IntelXe::sensorsSample(XeSensorsSample *x)
 	sensorsSampleLocked(x);
 	IOLockUnlock(gDevLock);
 }
+// Accelerator workloop: skip contended samples and leave PMT windows and the mailbox alone.
+IOReturn IntelXe::telemetrySampleTry(IntelXeGpuTelemetry *out) {
+	if (!IOLockTryLock(gDevLock)) return kIOReturnBusy;
+	*out = {};
+	out->version = INTELXE_TELEMETRY_KABI_VERSION;
+	out->core_count = xeCoreCount();
+	if (isInactive()) out->state = INTELXE_SENSORS_NO_DEVICE;
+	else if (suspended) out->state = INTELXE_SENSORS_ASLEEP;
+	else if (!bar0) out->state = INTELXE_SENSORS_NOT_MAPPED;
+	else {
+		const uint32_t wp1 = rd(0xc60);
+		if (wp1 == 0xffffffffu && rd(0x138000) == 0xffffffffu)
+			out->state = INTELXE_SENSORS_NO_ANSWER;
+		if (wp1 != 0xffffffffu) {
+			out->act_mhz = xeSensorsMhz(wp1 & 0x1ff);
+			out->valid |= INTELXE_TELEM_FREQ;
+		}
+	}
+	if (out->state == INTELXE_SENSORS_OK) {
+		if (gXePlat && gXePlat->hasMbxThermalInfo) {
+			out->pkg_temp_c = rd(BMG_PACKAGE_TEMPERATURE) & 0xff;
+			out->valid |= INTELXE_TELEM_TEMP;
+		}
+		intelxe_sensors s {};
+		engActSample(&s);
+		out->engine_count = s.engine_count;
+		for (uint32_t i = 0; i < s.engine_count; ++i) {
+			const auto &e = s.engines[i];
+			out->engines[i] = {e.engine_class, e.engine_instance, e.gt_id, e.flags, e.active_ticks, e.total_ticks};
+		}
+		if (s.engine_count) out->valid |= INTELXE_TELEM_ENGINES;
+	}
+	IOLockUnlock(gDevLock);
+	return kIOReturnSuccess;
+}
+
 void IntelXe::sensorsSampleLocked(XeSensorsSample *x)
 {
 	uint64_t t, ns;
 	clock_get_uptime(&t);
 	absolutetime_to_nanoseconds(t, &ns);
-	if (!bar0 || suspended || !gXePlat->hasMbxThermalInfo) {
+	if (!bar0 || suspended) {
 		xeSensorsBegin(*x, suspended ? INTELXE_SENSORS_ASLEEP : INTELXE_SENSORS_NOT_MAPPED, ns);
 		engActSample(&x->s);   // the counters need no register read while the GT cannot be read
 		return;
 	}
 	xeSensorsBegin(*x, INTELXE_SENSORS_OK, ns);
-	xeSensorsSetRegs(*x, rd(0xc60), rd(0xa008), rd(0x138000), rd(BMG_PACKAGE_TEMPERATURE), rd(BMG_VRAM_TEMPERATURE));
+	const bool hasTemp = gXePlat && gXePlat->hasMbxThermalInfo;
+	xeSensorsSetRegs(*x, rd(0xc60), rd(0xa008), rd(0x138000), hasTemp ? rd(BMG_PACKAGE_TEMPERATURE) : 0,
+		hasTemp ? rd(BMG_VRAM_TEMPERATURE) : 0, hasTemp);
 	if (x->s.state != INTELXE_SENSORS_OK) return;
 	engActSample(&x->s);
 	uint32_t rpe = 0, min = 0, max = 0;
@@ -1403,7 +1441,13 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_state);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_step);
 	sysctl_unregister_oid(&sysctl__debug_intelxe);
+	IOLockLock(gDevLock);
 	gDev = nullptr;
+	up = false;
+	IOMemoryMap *oldBar0 = bar0, *oldBar2 = bar2;
+	bar0 = nullptr;
+	bar2 = nullptr;
+	IOLockUnlock(gDevLock);
 	OSSafeReleaseNULL(mAdsMem);
 	OSSafeReleaseNULL(mCtMem);
 	OSSafeReleaseNULL(mSlpcMem);
@@ -1417,8 +1461,8 @@ void IntelXe::stop(IOService *provider) {
 	OSSafeReleaseNULL(ctMem);
 	OSSafeReleaseNULL(adsMem);
 	OSSafeReleaseNULL(fwMem);
-	OSSafeReleaseNULL(bar2);
-	OSSafeReleaseNULL(bar0);
+	OSSafeReleaseNULL(oldBar2);
+	OSSafeReleaseNULL(oldBar0);
 	OSSafeReleaseNULL(pci);
 	OSSafeReleaseNULL(gDmaMapper);
 	if (pwrLock) IORecursiveLockFree(pwrLock);
@@ -1664,6 +1708,8 @@ int IntelXe::pcodeInitStatusLocked() {
 // aperture. SG_TILE_ADDR_RANGE0 bits 17:8 hold the tile's local memory in GB (xe_vram.c). rb7u: a card that does not
 // answer yet reads 0xffffffff (1023 GB in About This Mac on macOS 26): nothing is published from such a read.
 void IntelXe::publishVram() {
+	if (const uint32_t cores = xeCoreCount(); cores > 0)
+		pci->setProperty("gpu-core-count", (unsigned long long)cores, 32);
 	if (!xePlatformHasVram(gXePlat)) {
 		uint64_t bytes = xeUmaBudgetBytes(max_mem);
 		pci->setProperty("VRAM,totalsize", &bytes, sizeof(bytes));

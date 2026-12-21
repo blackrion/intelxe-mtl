@@ -15,6 +15,7 @@
 extern const XePlatformDesc *gXePlat;
 #include "xe_pmt.h"
 #include "xe_pcode.h"   // PCODE_MAILBOX, PCODE_DATA0/1, PCODE_READY, DGFX_*, the power-limit words
+#include "uapi/intelxe_telemetry_kabi.h"
 #include "xe_sensors.h"   // debug.intelxe.sensors / sensors_raw: the sample and its text
 
 #define LOG(fmt, ...) IOLog("IntelXe: " fmt "\n", ##__VA_ARGS__)
@@ -112,6 +113,7 @@ private:
 public:
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
+	IOReturn telemetrySampleTry(IntelXeGpuTelemetry *out);
 	void sensorsSampleLocked(XeSensorsSample *x);
 	XeEnergyMeter energy;   // card and package energy sums and average power (xe_pmt.h), under gPmtLock
 	// xe_pcode.c xe_pcode_read: one mailbox read under gPcodeLock, PCODE_DEFAULT_TIMEOUT_MS; ENODATA while asleep
@@ -359,6 +361,8 @@ extern int gDirect, gDirectIdleUs;   // debug.intelxe.direct, direct_idle_us (xe
 int xeDirectSet(int on);
 // rb7p: boot-arg -intelxe_nowhitelist: 0 = no RING_FORCE_TO_NONPRIV programming (as rb7o); 1 = xe_reg_whitelist.c (default)
 extern int gNonpriv;
+
+uint32_t xeCoreCount();   // enabled geometry or compute DSS
 
 // Locks (IntelXe_start). gDevLock: bring-up, media bring-up, debug steps. gH2gLock/gG2hLock: the two directions of each
 // GuC's CT (primary 0, media 1). gFwLock: forcewake reference counts. gSayLock: the step report and G2H log. gDispLock:

@@ -34,7 +34,7 @@ static inline void xeSensorsBegin(XeSensorsSample &x, uint32_t state, uint64_t n
 // MTL_MIRROR_TARGET_WP1 (CAGF in 8:0), the request register (23+8:23), MTL_RP_STATE_CAP (RP0 8:0, RPn 24:16), the BMG
 // package and VRAM temperature registers (degrees in 7:0). A device that reads all ones in WP1 and the cap does not
 // answer: nothing is valid.
-static inline void xeSensorsSetRegs(XeSensorsSample &x, uint32_t wp1, uint32_t req, uint32_t cap, uint32_t pkg, uint32_t vram) {
+static inline void xeSensorsSetRegs(XeSensorsSample &x, uint32_t wp1, uint32_t req, uint32_t cap, uint32_t pkg, uint32_t vram, bool hasTemp = true) {
 	if (wp1 == 0xffffffffu && cap == 0xffffffffu) {
 		x.s.state = INTELXE_SENSORS_NO_ANSWER;
 		return;
@@ -43,9 +43,11 @@ static inline void xeSensorsSetRegs(XeSensorsSample &x, uint32_t wp1, uint32_t r
 	x.s.req_mhz = xeSensorsMhz(req >> 23 & 0x1ff);
 	x.s.rp0_mhz = xeSensorsMhz(cap & 0x1ff);
 	x.s.rpn_mhz = xeSensorsMhz(cap >> 16 & 0x1ff);
+	x.s.valid |= INTELXE_SENSORS_FREQ;
+	if (!hasTemp) return;
 	x.s.pkg_temp_c = (int32_t)(pkg & 0xff);
 	x.s.vram_temp_c = (int32_t)(vram & 0xff);
-	x.s.valid |= INTELXE_SENSORS_FREQ | INTELXE_SENSORS_TEMP;
+	x.s.valid |= INTELXE_SENSORS_TEMP;
 }
 
 // SLPC's efficient frequency and the range it runs with; 0 for max while SLPC has not started (no range then).
@@ -104,8 +106,16 @@ static inline int xeSensorsText(char *buf, size_t len, const XeSensorsSample &x)
 	case INTELXE_SENSORS_NO_DEVICE: return snprintf(buf, len, "no device\n");
 	default: break;
 	}
-	size_t n = (size_t)snprintf(buf, len, "act %u MHz, req %u MHz, RP0 %u MHz, RPn %u MHz, package %u C, VRAM %u C",
-		s.act_mhz, s.req_mhz, s.rp0_mhz, s.rpn_mhz, (uint32_t)s.pkg_temp_c, (uint32_t)s.vram_temp_c);
+	size_t n;
+	if (!(s.valid & INTELXE_SENSORS_TEMP)) {
+		const bool complete = !x.energyKnown && !x.limitsKnown;
+		n = (size_t)snprintf(buf, len, "act %u MHz, req %u MHz, RP0 %u MHz, RPn %u MHz, package n/a, VRAM n/a%s",
+			s.act_mhz, s.req_mhz, s.rp0_mhz, s.rpn_mhz, complete ? "\n" : "");
+		if (complete) return (int)n;
+	} else {
+		n = (size_t)snprintf(buf, len, "act %u MHz, req %u MHz, RP0 %u MHz, RPn %u MHz, package %u C, VRAM %u C",
+			s.act_mhz, s.req_mhz, s.rp0_mhz, s.rpn_mhz, (uint32_t)s.pkg_temp_c, (uint32_t)s.vram_temp_c);
+	}
 	if (x.energyKnown) {
 		if (x.pmtErr && n < len) {
 			n += (size_t)snprintf(buf + n, len - n, ", energy unavailable (PMT error %d, GUID 0x%08x)", x.pmtErr, x.guid);

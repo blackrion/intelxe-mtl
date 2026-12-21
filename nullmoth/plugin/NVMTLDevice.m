@@ -2984,9 +2984,25 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (NSUInteger)maxComputeThreadgroupMemory { uint32_t b = 0; nvmtl_vk_limits(NULL, &b, NULL, NULL, NULL); return b; }
 - (NSUInteger)maxThreadgroupMemoryLength { return [self maxComputeThreadgroupMemory]; }
 - (MTLSize)maxThreadsPerThreadgroup { uint32_t wg[3] = { 0, 0, 0 }; nvmtl_vk_limits(NULL, NULL, wg, NULL, NULL); return MTLSizeMake(wg[0], wg[1], wg[2]); }
-- (NSUInteger)gpuCoreCount { uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL, NULL, &sm);
-    if (!sm) { static int said; if (!said++) nvlog("gpuCoreCount: NVK reported no SM count; answering 1 so MPS divides by something real"); return 1; }
-    return sm; }
+- (NSUInteger)gpuCoreCount {
+    uint32_t sm = 0;
+    nvmtl_vk_limits(NULL, NULL, NULL, NULL, &sm);
+    if (sm) return sm;
+    NSNumber *cached = objc_getAssociatedObject(self, _cmd);
+    if (cached) return cached.unsignedIntegerValue;
+    uint32_t cores = 0;
+    io_registry_entry_t accel = [self acceleratorPort], pci = IO_OBJECT_NULL;
+    if (accel) {
+        nvmtl_registry_u32(accel, CFSTR("gpu-core-count"), &cores);
+        if (!cores && IORegistryEntryGetParentEntry(accel, kIOServicePlane, &pci) == KERN_SUCCESS) {
+            if (IOObjectConformsTo(pci, "IOPCIDevice"))
+                nvmtl_registry_u32(pci, CFSTR("gpu-core-count"), &cores);
+            IOObjectRelease(pci);
+        }
+    }
+    if (cores) objc_setAssociatedObject(self, _cmd, @(cores), OBJC_ASSOCIATION_RETAIN);
+    return cores ?: 1;
+}
 
 @end
 

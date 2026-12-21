@@ -211,6 +211,9 @@ static volatile int64_t gSysUsed;   // system-memory BOs (DRM_XE_MEM_REGION_CLAS
 
 static uint64_t gSysTotal;
 static uint32_t gRefClock, gGeomDss, gCompDss, gEuMask, gFfMode;
+
+uint32_t xeCoreCount() { return (uint32_t)__builtin_popcount(gGeomDss | gCompDss); }
+
 static uint64_t gL3Mask;
 static uint32_t gGraphicsGmd, gMediaGmd;
 // kSlots 16-byte slots at GGTT seqnoG: dword 0 the completed seqno, 1 the seqno of the job that started last, 2 the

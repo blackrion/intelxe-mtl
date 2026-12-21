@@ -181,6 +181,9 @@ fi
 
 if want tests || [ "$WHAT" = all ]; then
   echo "== tests"
+  xcrun --sdk "$SDK" clang++ -isysroot "$SDK" -std=c++17 -Wall -Wextra -Werror -I"$REPO/kernel/IntelXe/uapi" \
+    -o "$OUT/telemetry_test" "$NM/kexts/NVRM/accel/tests/telemetry_test.cpp"
+  "$OUT/telemetry_test"
   # host check of NMXAccel's head rule (kexts/NVRM/accel/nmx_heads.h): which IntelXeFB heads it arms, and when
   xcrun --sdk "$SDK" clang++ -isysroot "$SDK" -std=c++17 -Wall -Wextra -Werror -I"$NM/kexts/NVRM/accel" \
     -o "$OUT/nmx_heads_test" "$NM/kexts/NVRM/accel/tests/nmx_heads_test.cpp" && "$OUT/nmx_heads_test"

@@ -323,6 +323,12 @@ int xeCopyPinToPages(IntelXePinCopy *q);
 void xePinGet(void *pin);
 void xePinPut(void *pin);
 IOReturn IntelXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) {
+	if (fn && fn->isEqualTo("intelxeGpuTelemetry")) {
+		auto *r = static_cast<IntelXeGpuTelemetry *>(p1);
+		if (!r || r->version != INTELXE_TELEMETRY_KABI_VERSION) return kIOReturnBadArgument;
+		if (isInactive()) return kIOReturnNotAttached;
+		return telemetrySampleTry(r);
+	}
 	if (fn && p1 && fn->isEqualTo("intelxeSurfAdopt")) return xeSurfAdopt(static_cast<IntelXeSurfAdopt *>(p1)) ? kIOReturnError : kIOReturnSuccess;
 	if (fn && p1 && fn->isEqualTo("intelxeSurfRef")) return xeSurfRef(static_cast<IntelXeSurfAdopt *>(p1), true) ? kIOReturnError : kIOReturnSuccess;
 	if (fn && p1 && fn->isEqualTo("intelxeSurfRelease")) return xeSurfRef(static_cast<IntelXeSurfAdopt *>(p1), false) ? kIOReturnError : kIOReturnSuccess;

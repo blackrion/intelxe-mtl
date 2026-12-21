@@ -39,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           brew update
-          brew install meson ninja pkg-config spirv-llvm-translator spirv-tools
+          brew install meson ninja pkg-config glslang spirv-llvm-translator spirv-tools
 
           SPIRV_PREFIX="$(brew --prefix spirv-llvm-translator)"
           LLVM_DEP="$(brew deps --direct spirv-llvm-translator | grep -E '^llvm(@[0-9]+)?$' | head -n 1 || echo llvm)"

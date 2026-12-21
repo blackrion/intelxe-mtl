@@ -250,7 +250,8 @@ jobs:
           rm -rf "$OUT/refl" "$OUT/link" "$OUT/tile"
           cp -R user/tests/plugin/refl user/tests/plugin/link user/tests/plugin/tile "$OUT/"
 
-      - name: Run GPU-less Metal plugin host tests (x86_64 via Rosetta if available)
+      - name: Run GPU-less Metal plugin host tests (x86_64 via Rosetta on macOS 15; non-fatal, re-verified natively on macOS 26)
+        continue-on-error: true
         run: |
           set -euo pipefail
           OUT="$PWD/build/nullmoth"
@@ -298,7 +299,7 @@ jobs:
           done
           cp -R build/nullmoth/refl build/nullmoth/link build/nullmoth/tile "$DIST/tests/"
 
-          echo "=== Verifying x86_64 Mach-O outputs ==="
+          echo "=== Verifying x86_64 Mach-O outputs and clean dylib linkage ==="
           for bin in \
             "$DIST/kexts/IntelXe.kext/Contents/MacOS/IntelXe" \
             "$DIST/kexts/IntelXeFB.kext/Contents/MacOS/IntelXeFB" \
@@ -311,6 +312,10 @@ jobs:
             info="$(file "$bin")"
             echo "$info"
             echo "$info" | grep -q "x86_64"
+            if otool -L "$bin" | grep -E '/opt/homebrew|/usr/local/opt'; then
+              echo "ERROR: Homebrew dylib path leaked into $bin"
+              exit 1
+            fi
           done
 
           (cd "$DIST" && find kexts GPUBundles tests -type f | sort | xargs shasum -a 256) > "$DIST/SHA256SUMS.txt"
